@@ -1,6 +1,9 @@
 #include <std_include.hpp>
 #include "loader/component_loader.hpp"
 
+#include "console.hpp"
+#include "scheduler.hpp"
+
 #include "game/game.hpp"
 #include "game/demonware/servers/lobby_server.hpp"
 #include "game/demonware/servers/auth3_server.hpp"
@@ -509,10 +512,30 @@ namespace demonware
 			}
 		}
 
-		void request_start_match_stub()
+		void request_start_match_stub(char* party)
 		{
-			const auto* args = "StartServer";
-			game::UI_RunMenuScript(0, &args);
+			// The original only flags the party to start (party + 0x30F0) and sets the countdown end time
+			// (party + 0x30A4). The party frame (0x353370) then starts the match through 0x356D00, which keeps
+			// the party state machine in sync so intermission and private match map rotation keep working.
+			// Its online checks fail on our backend, so skip them and set the fields ourselves.
+			*reinterpret_cast<bool*>(party + 0x30F0) = true;
+			*reinterpret_cast<int*>(party + 0x30A4) = game::Sys_Milliseconds();
+
+			// If the party frame never picks it up, start the old way so the button still works
+			scheduler::once([party]()
+			{
+				auto& start_pending = *reinterpret_cast<bool*>(party + 0x30F0);
+				if (!start_pending)
+				{
+					return;
+				}
+
+				start_pending = false;
+				console::warn("Party did not start the match, falling back to StartServer\n");
+
+				const auto* args = "StartServer";
+				game::UI_RunMenuScript(0, &args);
+			}, scheduler::pipeline::main, 3s);
 		}
 	}
 
