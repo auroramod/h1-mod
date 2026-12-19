@@ -1520,6 +1520,12 @@ namespace d3d11
 		{
 			gui::shutdown_gui();
 
+			if (GetModuleHandleA("renderdoc.dll"))
+			{
+				// RenderDoc crashes on swap chain creation when the device keeps this flag
+				flags &= ~D3D11_CREATE_DEVICE_PREVENT_ALTERING_LAYER_SETTINGS_FROM_REGISTRY;
+			}
+
 			if (d3d11_debug->current.enabled)
 			{
 				flags |= D3D11_CREATE_DEVICE_DEBUG;
