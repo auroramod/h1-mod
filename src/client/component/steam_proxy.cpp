@@ -27,6 +27,10 @@ namespace steam_proxy
 
 		void* global_user_ = nullptr;
 
+		std::mutex steam_mutex_;
+		std::thread init_thread_;
+		std::atomic<bool> shutting_down_{false};
+
 		bool is_disabled()
 		{
 			static const auto disabled = utils::flags::has_flag("nosteam");
@@ -88,6 +92,7 @@ namespace steam_proxy
 		{
 			scheduler::schedule([]()
 			{
+				std::lock_guard _(steam_mutex_);
 				if (steam_client_module_
 					&& steam_pipe_
 					&& global_user_
@@ -111,6 +116,26 @@ namespace steam_proxy
 				return scheduler::cond_end;
 			});
 		}
+
+		void initialize_async(const size_t app_id, const bool is_sp)
+		{
+			try
+			{
+				std::lock_guard _(steam_mutex_);
+				if (shutting_down_.load(std::memory_order_acquire))
+				{
+					return;
+				}
+
+				load_client();
+				clean_up_on_error();
+				start_mod("\xF0\x9F\x8E\xAE" " H1-Mod: "s + (is_sp ? "Singleplayer" : "Multiplayer"), app_id);
+			}
+			catch (std::exception& e)
+			{
+				printf("Steam: %s\n", e.what());
+			}
+		}
 	}
 
 	class component final : public component_interface
@@ -123,26 +148,27 @@ namespace steam_proxy
 				return;
 			}
 
-			const auto app_id = game::environment::is_sp() ? 393080 : 393100;
+			const auto is_sp = game::environment::is_sp();
+			const auto app_id = is_sp ? 393080 : 393100;
 
 			SetEnvironmentVariableA("SteamAppId", utils::string::va("%lu", app_id));
 			SetEnvironmentVariableA("SteamGameId", utils::string::va("%llu", app_id & 0xFFFFFF));
 
-			load_client();
-			clean_up_on_error();
-
-			try
+			init_thread_ = std::thread([app_id, is_sp]()
 			{
-				start_mod("\xF0\x9F\x8E\xAE" " H1-Mod: "s + (game::environment::is_sp() ? "Singleplayer" : "Multiplayer"), app_id);
-			}
-			catch (std::exception& e)
-			{
-				printf("Steam: %s\n", e.what());
-			}
+				initialize_async(app_id, is_sp);
+			});
 		}
 
 		void pre_destroy() override
 		{
+			shutting_down_.store(true, std::memory_order_release);
+			if (init_thread_.joinable())
+			{
+				init_thread_.join();
+			}
+
+			std::lock_guard _(steam_mutex_);
 			if (steam_client_module_)
 			{
 				if (steam_pipe_)

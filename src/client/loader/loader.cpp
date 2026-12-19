@@ -99,44 +99,74 @@ void loader::load_imports(const utils::nt::library& target, const utils::nt::lib
 			name_table_entry = reinterpret_cast<uintptr_t*>(target.get_ptr() + descriptor->FirstThunk);
 		}
 
-		while (*name_table_entry)
+		std::size_t entry_count = 0;
+		while (name_table_entry[entry_count])
+		{
+			++entry_count;
+		}
+
+		DWORD old_protect = 0;
+		const std::size_t iat_bytes = entry_count * sizeof(uintptr_t);
+		if (iat_bytes > 0)
+		{
+			VirtualProtect(address_table_entry, iat_bytes, PAGE_EXECUTE_READWRITE, &old_protect);
+		}
+
+		utils::nt::library loaded_library{nullptr};
+
+		for (std::size_t i = 0; i < entry_count; ++i)
 		{
 			FARPROC function = nullptr;
 			std::string function_name;
 			const char* function_procname;
 
-			if (IMAGE_SNAP_BY_ORDINAL(*name_table_entry))
+			if (IMAGE_SNAP_BY_ORDINAL(name_table_entry[i]))
 			{
-				function_name = "#" + std::to_string(IMAGE_ORDINAL(*name_table_entry));
-				function_procname = MAKEINTRESOURCEA(IMAGE_ORDINAL(*name_table_entry));
+				function_name = "#" + std::to_string(IMAGE_ORDINAL(name_table_entry[i]));
+				function_procname = MAKEINTRESOURCEA(IMAGE_ORDINAL(name_table_entry[i]));
 			}
 			else
 			{
-				auto* import = PIMAGE_IMPORT_BY_NAME(target.get_ptr() + *name_table_entry);
+				auto* import = PIMAGE_IMPORT_BY_NAME(target.get_ptr() + name_table_entry[i]);
 				function_name = import->Name;
 				function_procname = function_name.data();
 			}
 
-			if (this->import_resolver_) function = FARPROC(this->import_resolver_(name, function_name));
+			if (this->import_resolver_)
+			{
+				function = FARPROC(this->import_resolver_(name, function_name));
+			}
+
 			if (!function)
 			{
-				auto library = utils::nt::library::load(name);
-				if (library)
+				if (!loaded_library)
 				{
-					function = GetProcAddress(library, function_procname);
+					loaded_library = utils::nt::library::load(name);
+				}
+
+				if (loaded_library)
+				{
+					function = GetProcAddress(loaded_library, function_procname);
 				}
 			}
 
 			if (!function)
 			{
+				if (iat_bytes > 0)
+				{
+					VirtualProtect(address_table_entry, iat_bytes, old_protect, &old_protect);
+				}
+
 				throw std::runtime_error(utils::string::va("Unable to load import '%s' from library '%s'",
 				                                           function_name.data(), name.data()));
 			}
 
-			utils::hook::set(address_table_entry, reinterpret_cast<uintptr_t>(function));
+			address_table_entry[i] = reinterpret_cast<uintptr_t>(function);
+		}
 
-			name_table_entry++;
-			address_table_entry++;
+		if (iat_bytes > 0)
+		{
+			VirtualProtect(address_table_entry, iat_bytes, old_protect, &old_protect);
 		}
 
 		descriptor++;

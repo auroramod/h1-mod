@@ -88,6 +88,29 @@ namespace fastfiles
 			std::uint64_t position;
 		};
 
+		void copy_cstr(char* dst, const std::size_t dst_size, const char* src)
+		{
+			if (!dst || dst_size == 0)
+			{
+				return;
+			}
+
+			if (!src)
+			{
+				dst[0] = '\0';
+				return;
+			}
+
+			std::size_t i = 0;
+			const std::size_t max_copy = dst_size - 1;
+			while (i < max_copy && src[i] != '\0')
+			{
+				dst[i] = src[i];
+				++i;
+			}
+			dst[i] = '\0';
+		}
+
 		void db_init_load_x_file_stub(game::DBFile* file, std::uint64_t offset)
 		{
 			console::info("Loading fastfile %s\n", file->name);
@@ -101,7 +124,7 @@ namespace fastfiles
 				fastfile = zone_name;
 			});
 
-			strncpy_s(last_zone_name, zone_name, _TRUNCATE);
+			copy_cstr(last_zone_name, sizeof(last_zone_name), zone_name);
 
 			optimization::begin_zone_load(zone_name);
 			db_try_load_x_file_internal_hook.invoke<void>(zone_name, flags);
@@ -110,12 +133,15 @@ namespace fastfiles
 
 		game::XAssetEntry* db_link_xasset_entry_stub(const game::XAssetType type, game::XAssetHeader* header)
 		{
+			void* pre_header_data = header ? header->data : nullptr;
 			pending_asset_type = type;
 			const auto result = db_link_xasset_entry_hook.invoke<game::XAssetEntry*>(type, header);
 			pending_asset_type = -1;
 
+			optimization::on_asset_linked(type, pre_header_data, header, result);
+
 			const auto* name = result && result->asset.header.data ? game::DB_GetXAssetName(&result->asset) : nullptr;
-			strncpy_s(last_asset_name, name ? name : "", _TRUNCATE);
+			copy_cstr(last_asset_name, sizeof(last_asset_name), name);
 			last_asset_type = type;
 
 			return result;
@@ -194,11 +220,11 @@ namespace fastfiles
 			return result;
 		}
 
-		void db_read_stream_file_stub(int a1, int a2)
+		int db_read_stream_file_stub(int a1, int a2)
 		{
 			// always use lz4 compressor type when reading stream files
 			*game::g_compressor = 4;
-			db_read_stream_file_hook.invoke<void>(a1, a2);
+			return db_read_stream_file_hook.invoke<int>(a1, a2);
 		}
 
 		void missing_content_error_stub()
@@ -303,6 +329,8 @@ namespace fastfiles
 			return true;
 		}
 
+		fastfile_index_t& fastfile_index = *new fastfile_index_t();
+
 		HANDLE find_fastfile(const std::string& filename, const bool check_loc_folder)
 		{
 			std::string path{};
@@ -319,9 +347,9 @@ namespace fastfiles
 				loc_folder = game::SEH_GetCurrentLanguageName() + "/"s;
 			}
 
-			if (!filesystem::find_file(loc_folder + filename, &path))
+			if (!fastfile_index.lookup(loc_folder + filename, &path))
 			{
-				if (!filesystem::find_file("zone/"s + loc_folder + filename, &path))
+				if (!fastfile_index.lookup("zone/"s + loc_folder + filename, &path))
 				{
 					return INVALID_HANDLE_VALUE;
 				}
@@ -734,6 +762,8 @@ namespace fastfiles
 		void db_unload_x_zones_stub(const unsigned short* unload_zones,
 			const unsigned int unload_count, const bool create_default)
 		{
+			optimization::before_unload_zones(unload_zones, unload_count);
+
 			for (auto i = 0u; i < unload_count; i++)
 			{
 				const auto zone_name = get_zone_name_internal(unload_zones[i]);
@@ -2249,6 +2279,80 @@ namespace fastfiles
 			reallocate_asset_pool_multiplier<game::ASSET_TYPE_LOADED_SOUND, 2>();
 			reallocate_asset_pool_multiplier<game::ASSET_TYPE_LOCALIZE_ENTRY, 2>();
 		}
+	}
+
+	std::string fastfile_index_t::to_lower_copy(std::string s)
+	{
+		std::transform(s.begin(), s.end(), s.begin(), [](const unsigned char c)
+		{
+			return static_cast<char>(std::tolower(c));
+		});
+		return s;
+	}
+
+	void fastfile_index_t::scan_directory(const std::filesystem::path& dir, const std::string& prefix)
+	{
+		std::error_code ec{};
+		if (!std::filesystem::is_directory(dir, ec))
+		{
+			return;
+		}
+
+		for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+		{
+			if (ec || !entry.is_regular_file(ec))
+			{
+				continue;
+			}
+
+			const auto& p = entry.path();
+			const auto ext = to_lower_copy(p.extension().string());
+			if (ext != ".ff" && ext != ".pak")
+			{
+				continue;
+			}
+
+			const auto key = prefix + to_lower_copy(p.filename().string());
+			files.try_emplace(key, p.generic_string());
+		}
+	}
+
+	bool fastfile_index_t::lookup(const std::string& rel_key, std::string* out_path)
+	{
+		const auto gen = filesystem::get_generation();
+		const std::string lang = game::SEH_GetCurrentLanguageName();
+		const auto key = to_lower_copy(rel_key);
+
+		std::lock_guard _(mutex);
+		if (generation != gen || language != lang)
+		{
+			files.clear();
+			const auto search_paths = filesystem::get_search_paths();
+			const auto lang_prefix = to_lower_copy(lang) + "/";
+
+			for (const auto& sp : search_paths)
+			{
+				const std::filesystem::path base(sp);
+				scan_directory(base, "");
+				scan_directory(base / "zone", "zone/");
+				if (!lang.empty())
+				{
+					scan_directory(base / lang, lang_prefix);
+					scan_directory(base / "zone" / lang, "zone/" + lang_prefix);
+				}
+			}
+
+			generation = gen;
+			language = lang;
+		}
+
+		if (const auto it = files.find(key); it != files.end())
+		{
+			*out_path = it->second;
+			return true;
+		}
+
+		return false;
 	}
 
 	std::string get_load_state()

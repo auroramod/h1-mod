@@ -9,55 +9,639 @@
 
 #include <utils/hook.hpp>
 
+#include <algorithm>
+#include <atomic>
 #include <bcrypt.h>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <intrin.h>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+#include <wmmintrin.h>
 
 #pragma comment(lib, "bcrypt.lib")
+
+#ifndef BCRYPT_HASH_REUSABLE_FLAG
+#define BCRYPT_HASH_REUSABLE_FLAG 0x00000020
+#endif
 
 namespace optimization
 {
 	namespace
 	{
-		struct zone_prefault_t
-		{
-			std::mutex mutex;
-			std::condition_variable cv;
-			std::deque<std::pair<volatile char*, std::size_t>> ranges;
-			bool started = false;
-			bool busy = false;
-			bool armed = false;
-			std::uint64_t body_left = 0;
-			std::atomic_bool cancel{false};
-			std::atomic<DWORD> loader_id{0};
-		};
+		using load_clock = std::chrono::steady_clock;
 
-		constexpr std::uint64_t sound_read_window = 16 * 1024 * 1024;
-		constexpr std::uint64_t sound_read_max_gap = 1024 * 1024;
-
-		constexpr std::uint64_t sector_mask = 0xFFF;
-
+		constexpr std::uint64_t sector_size = 0x1000;
+		constexpr std::uint64_t sector_mask = sector_size - 1;
 		constexpr std::uint64_t xfile_header_size = 0x48;
 
+		constexpr std::uint64_t retail_read_stage = 0x40000;
+		constexpr std::uint64_t large_read_stage = 4 * 1024 * 1024;
+		constexpr std::uint64_t sound_read_window = 16 * 1024 * 1024;
+		constexpr std::uint64_t async_sound_window = 4 * 1024 * 1024;
+		constexpr std::uint64_t sound_read_max_gap = 2 * 1024 * 1024;
+
+		constexpr std::uintptr_t addr_g_dbReadXFilePtr = 0x14338E000;
+		constexpr std::uintptr_t addr_g_dbReadEndOffset = 0x14338E008;
+		constexpr std::uintptr_t addr_g_loadOutstandingRead = 0x14338E014;
+		constexpr std::uintptr_t addr_db_xfileReadPending = 0x14338E01C;
+		constexpr std::uintptr_t addr_g_load = 0x14338E020;
+		constexpr std::uintptr_t addr_g_dbReadBuf = 0x14338F000;
+
+		constexpr std::uintptr_t addr_g_dbAuthState = 0x14326A810;
+		constexpr std::uintptr_t addr_g_lzxDecmpContext = 0x143247F80;
+		constexpr std::uintptr_t addr_image_stream_files = 0x145332C90;
+		constexpr std::uintptr_t addr_rijndael_skey = 0x14083D6C0;
+		constexpr std::uintptr_t addr_fastfile_magic_signed = 0x14083D8E8;
+		constexpr std::uintptr_t addr_fastfile_magic_unsigned = 0x14083D8F8;
+		constexpr std::uintptr_t addr_r_loadForRenderer = 0x14FD61BE0;
+
+		inline bool is_enabled(const game::dvar_t* dvar)
+		{
+			return dvar != nullptr && dvar->current.enabled;
+		}
+
+		inline std::uint64_t align_down(const std::uint64_t value, const std::uint64_t alignment)
+		{
+			return value & ~(alignment - 1);
+		}
+
+		inline std::uint64_t align_up(const std::uint64_t value, const std::uint64_t alignment)
+		{
+			return (value + alignment - 1) & ~(alignment - 1);
+		}
+
+		inline int make_sound_pak_key(const game::PackedLoadedSound* sound)
+		{
+			return sound->isLocalized | (sound->fileIndex << 16);
+		}
+
+		inline std::int64_t ns_since(const load_clock::time_point& start)
+		{
+			return std::chrono::duration_cast<std::chrono::nanoseconds>(load_clock::now() - start).count();
+		}
+
+		inline std::int64_t now_ms()
+		{
+			return std::chrono::duration_cast<std::chrono::milliseconds>(load_clock::now().time_since_epoch()).count();
+		}
+
 		utils::hook::detour db_read_x_file_hook;
+		utils::hook::detour db_read_x_file_stage_hook;
+		utils::hook::detour db_wait_x_file_stage_hook;
 		utils::hook::detour pmem_commit_memory_hook;
 		utils::hook::detour pmem_decommit_memory_hook;
+		utils::hook::detour sys_temp_priority_begin_hook;
+		utils::hook::detour sd_start_alias_hook;
 
 		game::dvar_t* db_verify_zone_hashes = nullptr;
 		game::dvar_t* db_coalesce_sound_reads = nullptr;
 		game::dvar_t* db_prefault_zone_memory = nullptr;
 		game::dvar_t* db_throttle_streaming_on_load = nullptr;
-			using load_clock = std::chrono::steady_clock;
+		game::dvar_t* db_large_read_buffers = nullptr;
+		game::dvar_t* db_parallel_zone_load = nullptr;
+		game::dvar_t* db_async_sound_reads = nullptr;
+		game::dvar_t* db_parallel_shaders = nullptr;
+		game::dvar_t* db_fast_pak_headers = nullptr;
+		game::dvar_t* db_profile_loads = nullptr;
 
 		char current_zone[256]{};
 		load_clock::time_point zone_load_start{};
 		std::atomic<DWORD> loader_thread{0};
+		std::atomic<DWORD> pipeline_thread_id{0};
 		std::atomic<int> zone_loads_in_flight{0};
-		zone_prefault_t zone_prefault;
+		std::atomic<std::int64_t> last_zone_end_ms{0};
+		std::atomic<bool> initial_boot_done{false};
+		std::atomic<bool> in_db_load_x_file{false};
+		zone_profile_t profile;
 
-		std::uint64_t read_sound_window(game::StreamFile& file, const std::uint64_t offset, const std::uint64_t size, char* buffer)
+		std::mutex& zone_load_mutex = *new std::mutex();
+		std::condition_variable& zone_load_cv = *new std::condition_variable();
+		worker_pool_t& worker_pool = *new worker_pool_t();
+
+		std::uint8_t* large_read_buf = nullptr;
+
+		inline bool is_loader_or_pipeline_thread()
 		{
-			const auto aligned_offset = offset & ~sector_mask;
+			const auto tid = GetCurrentThreadId();
+			return tid == loader_thread.load(std::memory_order_relaxed) ||
+				tid == pipeline_thread_id.load(std::memory_order_relaxed);
+		}
+
+		BCRYPT_ALG_HANDLE get_sha256_algorithm()
+		{
+			static const auto algorithm = []() -> BCRYPT_ALG_HANDLE
+			{
+				BCRYPT_ALG_HANDLE handle{};
+				return BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&handle, BCRYPT_SHA256_ALGORITHM, nullptr, 0))
+					? handle
+					: nullptr;
+			}();
+			return algorithm;
+		}
+
+		bool compute_sha256_cng(const std::uint8_t* data, const std::size_t size, std::uint8_t digest[32])
+		{
+			const auto alg = get_sha256_algorithm();
+			if (!alg)
+			{
+				return false;
+			}
+
+			struct thread_hash_t
+			{
+				BCRYPT_HASH_HANDLE handle = nullptr;
+				bool tried = false;
+
+				~thread_hash_t()
+				{
+					if (handle)
+					{
+						BCryptDestroyHash(handle);
+					}
+				}
+			};
+
+			thread_local thread_hash_t tls_hash;
+			if (!tls_hash.tried)
+			{
+				tls_hash.tried = true;
+				BCRYPT_HASH_HANDLE handle = nullptr;
+				if (BCRYPT_SUCCESS(BCryptCreateHash(alg, &handle, nullptr, 0, nullptr, 0, BCRYPT_HASH_REUSABLE_FLAG)))
+				{
+					tls_hash.handle = handle;
+				}
+			}
+
+			if (tls_hash.handle &&
+				BCRYPT_SUCCESS(BCryptHashData(tls_hash.handle, const_cast<PUCHAR>(data), static_cast<ULONG>(size), 0)) &&
+				BCRYPT_SUCCESS(BCryptFinishHash(tls_hash.handle, digest, 32, 0)))
+			{
+				return true;
+			}
+
+			return BCRYPT_SUCCESS(BCryptHash(alg, nullptr, 0, const_cast<PUCHAR>(data), static_cast<ULONG>(size), digest, 32));
+		}
+
+		int verify_zone_chunk(const std::uint8_t* expected, const std::uint8_t* data)
+		{
+			constexpr std::size_t chunk_size = 0x4000;
+
+			if (db_verify_zone_hashes && !db_verify_zone_hashes->current.enabled)
+			{
+				return 0;
+			}
+
+			const auto prof = is_enabled(db_profile_loads);
+			const auto t0 = prof ? load_clock::now() : load_clock::time_point{};
+
+			std::uint8_t digest[32]{};
+			if (!compute_sha256_cng(data, chunk_size, digest))
+			{
+				alignas(16) std::uint8_t state[0x100]{};
+				game::mp::sha256_init(state);
+				game::mp::sha256_process(state, data, chunk_size);
+				game::mp::sha256_done(state, digest);
+			}
+
+			if (prof)
+			{
+				profile.hash_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+			}
+
+			return std::memcmp(expected, digest, sizeof(digest));
+		}
+
+		void* verify_zone_chunk_stub(const std::size_t resume)
+		{
+			return utils::hook::assemble([resume](utils::hook::assembler& a)
+			{
+				a.mov(rcx, rbx); // rbx holds the expected hash
+				a.mov(rdx, r12); // r12 has the chunk
+				a.call_aligned(verify_zone_chunk);
+				a.jmp(resume);
+			});
+		}
+
+		inline bool is_large_read_buf_ptr(const std::uint8_t* ptr)
+		{
+			return large_read_buf != nullptr &&
+				ptr >= large_read_buf &&
+				ptr < large_read_buf + 2 * large_read_stage;
+		}
+
+		void db_read_x_file_stage_stub()
+		{
+			auto* g_load = reinterpret_cast<db_load_data_t*>(addr_g_load);
+			const bool use_large = is_enabled(db_large_read_buffers) &&
+				large_read_buf != nullptr &&
+				g_load->file != nullptr &&
+				g_load->file->dcache_file == 0;
+
+			if (!use_large)
+			{
+				db_read_x_file_stage_hook.invoke<void>();
+				return;
+			}
+
+			game::mp::Sys_WaitDatabaseThread();
+
+			if (g_load->file_buffer == reinterpret_cast<std::uint8_t*>(addr_g_dbReadBuf))
+			{
+				g_load->file_buffer = large_read_buf;
+			}
+
+			const auto stage_cap = is_large_read_buf_ptr(g_load->file_buffer) ? large_read_stage : retail_read_stage;
+			const auto read_size = static_cast<std::uint32_t>(std::min<std::uint64_t>(g_load->read_size, stage_cap));
+			auto* file = g_load->file;
+
+			if (!file->handle && !file->dcache_file)
+			{
+				g_load->read_error = 0;
+				if (!file->memory_buffer_size)
+				{
+					g_load->completed_size = 0;
+					return;
+				}
+
+				const auto copy_size = static_cast<std::uint32_t>(std::min<std::uint64_t>(file->memory_buffer_size, read_size));
+				std::memmove(g_load->file_buffer, file->memory_buffer, copy_size);
+				file->memory_buffer += copy_size;
+				file->memory_buffer_size -= copy_size;
+				g_load->completed_size = copy_size;
+				*reinterpret_cast<volatile int*>(addr_g_loadOutstandingRead) = 2;
+				return;
+			}
+
+			*reinterpret_cast<db_file_t**>(addr_g_dbReadXFilePtr) = file;
+			*reinterpret_cast<std::uint64_t*>(addr_g_dbReadEndOffset) = g_load->offset + read_size;
+
+			const auto db_fs = *game::db_fs;
+			const auto result = db_fs->vftbl->Read(db_fs, file->handle, g_load->offset, read_size, g_load->file_buffer);
+			*reinterpret_cast<std::uint8_t*>(addr_db_xfileReadPending) = 1;
+
+			if (result == 0)
+			{
+				*reinterpret_cast<volatile int*>(addr_g_loadOutstandingRead) = 1;
+			}
+			else if (result != 1)
+			{
+				game::Sys_Error("Read error of file '%s' (0x%08x)", file->name, static_cast<int>(result));
+			}
+		}
+
+		void db_wait_x_file_stage_stub()
+		{
+			auto* g_load = reinterpret_cast<db_load_data_t*>(addr_g_load);
+			const bool prof = is_enabled(db_profile_loads) && is_loader_or_pipeline_thread();
+			const auto t0 = prof ? load_clock::now() : load_clock::time_point{};
+
+			if (!is_large_read_buf_ptr(g_load->file_buffer))
+			{
+				db_wait_x_file_stage_hook.invoke<void>();
+				if (prof)
+				{
+					profile.io_wait_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+					profile.io_bytes.fetch_add(g_load->completed_size, std::memory_order_relaxed);
+				}
+				return;
+			}
+
+			auto* outstanding = reinterpret_cast<volatile int*>(addr_g_loadOutstandingRead);
+			if (*outstanding == 0)
+			{
+				game::mp::DB_DirtyDiscError();
+			}
+
+			int read_result = g_load->read_error;
+			if (*outstanding == 1)
+			{
+				*reinterpret_cast<std::uint8_t*>(addr_db_xfileReadPending) = 0;
+				if (g_load->file != nullptr)
+				{
+					const auto db_fs = *game::db_fs;
+					read_result = db_fs->vftbl->Tell(db_fs, g_load->file->handle, &g_load->completed_size);
+					g_load->read_error = read_result;
+				}
+			}
+
+			const std::uint64_t stage_read_size = (read_result == 2) ? 0 : g_load->completed_size;
+			auto* buf = g_load->file_buffer;
+
+			*outstanding = 0;
+			g_load->offset += stage_read_size;
+			g_load->stream.next_in = buf;
+			g_load->start_in = buf;
+			g_load->read_size = (stage_read_size == large_read_stage) ? (g_load->read_size - large_read_stage) : 0;
+			g_load->completed_size = stage_read_size;
+			g_load->stream.avail_in = static_cast<std::uint32_t>(stage_read_size);
+			g_load->file_buffer = (buf == large_read_buf) ? (large_read_buf + large_read_stage) : large_read_buf;
+
+			if (g_load->reading_resident != 0)
+			{
+				game::mp::LoadBar_ReadResident(stage_read_size);
+			}
+
+			if (prof)
+			{
+				profile.io_wait_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+				profile.io_bytes.fetch_add(stage_read_size, std::memory_order_relaxed);
+			}
+		}
+
+		aes_ni_ctx_t aes_ctx;
+
+		void db_parse_image_file_headers_stub()
+		{
+			if (!is_enabled(db_fast_pak_headers))
+			{
+				game::mp::DB_ParseImageFileHeaders();
+				return;
+			}
+
+			auto* slots = reinterpret_cast<image_stream_file_t*>(addr_image_stream_files);
+
+			int pending_indices[97]{};
+			int pending_count = 0;
+			for (int i = 0; i < 97; ++i)
+			{
+				if (slots[i].file.handle != nullptr && slots[i].entry_count == 0)
+				{
+					pending_indices[pending_count++] = i;
+				}
+			}
+
+			if (pending_count == 0)
+			{
+				return;
+			}
+
+			aes_ctx.init();
+
+			const auto prof = is_enabled(db_profile_loads);
+			const auto db_fs = *game::db_fs;
+			const auto magic_signed = *reinterpret_cast<const std::uint64_t*>(addr_fastfile_magic_signed);
+			const auto magic_unsigned = *reinterpret_cast<const std::uint64_t*>(addr_fastfile_magic_unsigned);
+
+			static std::uint8_t* first_pages = nullptr;
+			if (!first_pages)
+			{
+				first_pages = static_cast<std::uint8_t*>(
+					VirtualAlloc(nullptr, 97 * sector_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+			}
+
+			if (!first_pages)
+			{
+				game::mp::DB_ParseImageFileHeaders();
+				return;
+			}
+
+			const auto t0 = prof ? load_clock::now() : load_clock::time_point{};
+
+			for (int k = 0; k < pending_count; ++k)
+			{
+				auto& slot = slots[pending_indices[k]];
+				console::info("Loading fastfile %s\n", slot.file.name);
+				db_fs->vftbl->Read(db_fs, slot.file.handle, 0, sector_size, first_pages + k * sector_size);
+			}
+
+			std::uint8_t* bulk_buf = nullptr;
+			std::size_t bulk_cap = 0;
+
+			for (int k = 0; k < pending_count; ++k)
+			{
+				auto& slot = slots[pending_indices[k]];
+				auto* page = first_pages + k * sector_size;
+
+				std::uint64_t bytes_read = 0;
+				db_fs->vftbl->Tell(db_fs, slot.file.handle, &bytes_read);
+				if (bytes_read < 316)
+				{
+					game::mp::DB_DirtyDiscError();
+					continue;
+				}
+
+				const auto magic = *reinterpret_cast<const std::uint64_t*>(page);
+				if (magic != magic_signed && magic != magic_unsigned)
+				{
+					game::mp::DB_DirtyDiscError();
+					continue;
+				}
+
+				alignas(16) std::uint8_t dec_count[16]{};
+				aes_ctx.decrypt_block(page + 12, dec_count);
+				const auto count = *reinterpret_cast<const std::uint32_t*>(dec_count);
+				slot.entry_count = count;
+
+				if (count == 0)
+				{
+					slot.entries = game::mp::Z_MallocInternal(0);
+					continue;
+				}
+
+				const std::size_t table_bytes = static_cast<std::size_t>(count) * 16;
+				auto* entries = static_cast<std::uint8_t*>(game::mp::Z_MallocInternal(table_bytes));
+				slot.entries = entries;
+
+				constexpr std::size_t header_end = 316;
+				const std::size_t in_first_page = bytes_read > header_end
+					? std::min<std::size_t>(bytes_read - header_end, table_bytes)
+					: 0;
+				const std::size_t remaining = table_bytes - in_first_page;
+
+				std::uint8_t* enc_tail = nullptr;
+				if (remaining > 0)
+				{
+					const auto aligned_rem = static_cast<std::size_t>(align_up(remaining, sector_size));
+					if (aligned_rem > bulk_cap)
+					{
+						if (bulk_buf)
+						{
+							VirtualFree(bulk_buf, 0, MEM_RELEASE);
+						}
+						bulk_cap = static_cast<std::size_t>(align_up(aligned_rem, 0x10000));
+						bulk_buf = static_cast<std::uint8_t*>(
+							VirtualAlloc(nullptr, bulk_cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+						if (!bulk_buf)
+						{
+							bulk_cap = 0;
+							game::mp::DB_DirtyDiscError();
+							continue;
+						}
+					}
+
+					std::uint64_t tail_read = 0;
+					db_fs->vftbl->Read(db_fs, slot.file.handle, sector_size, aligned_rem, bulk_buf);
+					db_fs->vftbl->Tell(db_fs, slot.file.handle, &tail_read);
+					if (tail_read < remaining)
+					{
+						game::mp::DB_DirtyDiscError();
+						continue;
+					}
+					enc_tail = bulk_buf;
+				}
+
+				for (std::uint32_t e = 0; e < count; ++e)
+				{
+					const std::size_t off = static_cast<std::size_t>(e) * 16;
+					if (off + 16 <= in_first_page)
+					{
+						aes_ctx.decrypt_block(page + header_end + off, entries + off);
+					}
+					else if (off >= in_first_page)
+					{
+						aes_ctx.decrypt_block(enc_tail + (off - in_first_page), entries + off);
+					}
+					else
+					{
+						alignas(16) std::uint8_t tmp[16]{};
+						const std::size_t part1 = in_first_page - off;
+						std::memcpy(tmp, page + header_end + off, part1);
+						std::memcpy(tmp + part1, enc_tail, 16 - part1);
+						aes_ctx.decrypt_block(tmp, entries + off);
+					}
+				}
+			}
+
+			if (bulk_buf)
+			{
+				VirtualFree(bulk_buf, 0, MEM_RELEASE);
+			}
+
+			if (prof)
+			{
+				profile.pak_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+				profile.pak_count.fetch_add(static_cast<std::uint32_t>(pending_count), std::memory_order_relaxed);
+			}
+		}
+
+		zone_prefault_t& zone_prefault = *new zone_prefault_t();
+
+		std::uint64_t pmem_commit_memory_stub(game::PMemRange* range)
+		{
+			const auto result = pmem_commit_memory_hook.invoke<std::uint64_t>(range);
+			if (result)
+			{
+				console::error("Failed to commit 0x%llX bytes of zone memory at %p (error %lu)\n",
+					static_cast<std::uint64_t>(range->blocks) << 16, range->base, GetLastError());
+			}
+			else if (zone_prefault.loader_id == GetCurrentThreadId())
+			{
+				zone_prefault.add(range->base, static_cast<std::size_t>(range->blocks) << 16);
+			}
+
+			return result;
+		}
+
+		std::uint64_t pmem_decommit_memory_stub(const std::uint64_t a1, const std::uint64_t a2,
+		                                        const std::uint64_t a3, const std::uint64_t a4)
+		{
+			zone_prefault.stop();
+			return pmem_decommit_memory_hook.invoke<std::uint64_t>(a1, a2, a3, a4);
+		}
+
+		zone_pipeline_t& zone_pipeline = *new zone_pipeline_t();
+
+		shader_system_t& shader_sys = *new shader_system_t();
+
+		void load_create_ps_stub(std::uint64_t* bytecode, void* shader)
+		{
+			if (!shader_sys.defer(game::ASSET_TYPE_PIXELSHADER, bytecode, shader, true))
+			{
+				game::mp::Load_CreatePixelShaderProgram(bytecode, shader);
+			}
+		}
+
+		void load_create_vs_stub(std::uint64_t* bytecode, void* shader)
+		{
+			if (!shader_sys.defer(game::ASSET_TYPE_VERTEXSHADER, bytecode, shader, true))
+			{
+				game::mp::Load_CreateVertexShaderProgram(bytecode, shader);
+			}
+		}
+
+		void load_create_hs_stub(std::uint64_t* bytecode, void* shader)
+		{
+			if (!shader_sys.defer(game::ASSET_TYPE_HULLSHADER, bytecode, shader, true))
+			{
+				game::mp::Load_CreateHullShaderProgram(bytecode, shader);
+			}
+		}
+
+		void load_create_ds_stub(std::uint64_t* bytecode, void* shader)
+		{
+			if (!shader_sys.defer(game::ASSET_TYPE_DOMAINSHADER, bytecode, shader, true))
+			{
+				game::mp::Load_CreateDomainShaderProgram(bytecode, shader);
+			}
+		}
+
+		void load_create_cs_stub(std::uint64_t* bytecode, void* shader)
+		{
+			if (!shader_sys.defer(game::ASSET_TYPE_COMPUTESHADER, bytecode, shader, false))
+			{
+				game::mp::Load_CreateComputeShaderProgram(bytecode, shader);
+			}
+		}
+
+		void db_free_x_zone_temp_memory_stub(const char* name, void* zone_mem)
+		{
+			shader_sys.wait_all();
+			game::mp::DB_FreeXZoneTempMemory(name, zone_mem);
+		}
+
+		sound_window_t build_sound_window(game::PackedLoadedSound* const* sounds, const int count,
+		                                  const int start_idx, const std::uint64_t max_window_bytes,
+		                                  const std::uint64_t file_base_offset = 0)
+		{
+			const auto* first = sounds[start_idx];
+			const int key = make_sound_pak_key(first);
+
+			sound_window_t w{};
+			w.first = start_idx;
+			w.start_offset = first->offset;
+			std::uint64_t window_end = first->offset + first->length;
+
+			int last = start_idx + 1;
+			const std::uint64_t max_span = max_window_bytes - sector_size;
+			if (first->length <= max_span)
+			{
+				while (last < count)
+				{
+					const auto* next = sounds[last];
+					if (make_sound_pak_key(next) != key ||
+						next->offset < w.start_offset ||
+						next->offset > window_end + sound_read_max_gap ||
+						std::max(window_end, next->offset + next->length) - w.start_offset > max_span)
+					{
+						break;
+					}
+					window_end = std::max(window_end, next->offset + next->length);
+					++last;
+				}
+			}
+
+			w.last = last;
+			w.length = window_end - w.start_offset;
+
+			const std::uint64_t abs_start = file_base_offset + w.start_offset;
+			w.aligned_offset = align_down(abs_start, sector_size);
+			w.skip = abs_start - w.aligned_offset;
+			w.aligned_size = align_up(w.skip + w.length, sector_size);
+			return w;
+		}
+
+		async_sound_reader_t& async_sounds = *new async_sound_reader_t();
+
+		std::uint64_t read_sound_window_sync(game::StreamFile& file, const std::uint64_t offset,
+		                                     const std::uint64_t size, char* buffer)
+		{
+			const auto aligned_offset = align_down(offset, sector_size);
 			const auto skip = offset - aligned_offset;
-			const auto aligned_size = (skip + size + sector_mask) & ~sector_mask;
+			const auto aligned_size = align_up(skip + size, sector_size);
 
 			const auto db_fs = *game::db_fs;
 			db_fs->vftbl->Read(db_fs, file.handle, aligned_offset, aligned_size, buffer);
@@ -67,20 +651,17 @@ namespace optimization
 			return bytes_read > skip ? std::min(bytes_read - skip, size) : 0;
 		}
 
-		/*
-			rewrite of DB_ReadPackedLoadedSounds that batches neighbouring sounds of the same soundfile into one large read instead of one 
-			blocking read per sound. this function is HUGE, and has been tested with positive gains and no negatives as far as I can tell... -mikey
-		*/
-		void read_packed_loaded_sounds(game::PackedLoadedSound* const* sounds, const int count, char* buffer)
+		void read_packed_loaded_sounds_sync(game::PackedLoadedSound* const* sounds, const int count, char* buffer)
 		{
 			game::StreamFile file{};
-			auto current_key = -1;
+			int current_key = -1;
+			std::uint64_t total_bytes = 0;
 
-			auto i = 0;
+			int i = 0;
 			while (i < count)
 			{
-				const auto first = sounds[i];
-				const auto key = first->isLocalized | (first->fileIndex << 16);
+				auto* first = sounds[i];
+				const int key = make_sound_pak_key(first);
 				if (key != current_key)
 				{
 					if (file.handle)
@@ -103,67 +684,55 @@ namespace optimization
 					continue;
 				}
 
-				if (first->length > sound_read_window - 0x1000)
+				if (first->length > sound_read_window - sector_size)
 				{
 					std::uint64_t done = 0;
 					while (done < first->length)
 					{
-						const auto piece = std::min(first->length - done, sound_read_window - 0x1000);
-						const auto got = read_sound_window(file, file.startOffset + first->offset + done, piece, buffer);
+						const auto piece = std::min(first->length - done, sound_read_window - sector_size);
+						const auto abs_off = file.startOffset + first->offset + done;
+						const auto got = read_sound_window_sync(file, abs_off, piece, buffer);
 						if (!got)
 						{
 							break;
 						}
 
-						std::memcpy(first->dest + done, buffer + ((file.startOffset + first->offset + done) & sector_mask), got);
+						std::memcpy(first->dest + done, buffer + (abs_off & sector_mask), got);
 						done += got;
+						total_bytes += got;
 					}
 
-					first->fileIndex = 0;
+					std::atomic_ref<std::uint16_t>(first->fileIndex).store(0, std::memory_order_release);
 					++i;
 					continue;
 				}
 
-				const auto window_start = first->offset;
-				auto window_end = first->offset + first->length;
-				auto last = i + 1;
-				while (last < count)
-				{
-					const auto next = sounds[last];
-					if ((next->isLocalized | (next->fileIndex << 16)) != key || next->offset < window_start ||
-						next->offset > window_end + sound_read_max_gap ||
-						std::max(window_end, next->offset + next->length) - window_start > sound_read_window - 0x1000)
-					{
-						break;
-					}
+				const auto w = build_sound_window(sounds, count, i, sound_read_window, file.startOffset);
+				const auto got = read_sound_window_sync(file, file.startOffset + w.start_offset, w.length, buffer);
+				const char* data = buffer + w.skip;
 
-					window_end = std::max(window_end, next->offset + next->length);
-					++last;
+				for (int j = w.first; j < w.last; ++j)
+				{
+					auto* snd = sounds[j];
+					const auto rel = snd->offset - w.start_offset;
+					if (rel < got && snd->length)
+					{
+						const auto copy_len = std::min(snd->length, got - rel);
+						std::memcpy(snd->dest, data + rel, copy_len);
+						total_bytes += copy_len;
+					}
+					std::atomic_ref<std::uint16_t>(snd->fileIndex).store(0, std::memory_order_release);
 				}
 
-				const auto absolute_start = file.startOffset + window_start;
-				const auto got = read_sound_window(file, absolute_start, window_end - window_start, buffer);
-				const auto data = buffer + (absolute_start & sector_mask);
-
-				for (auto j = i; j < last; ++j)
-				{
-					const auto sound = sounds[j];
-					const auto rel = sound->offset - window_start;
-					if (rel < got && sound->length)
-					{
-						std::memcpy(sound->dest, data + rel, std::min(sound->length, got - rel));
-					}
-
-					sound->fileIndex = 0;
-				}
-
-				i = last;
+				i = w.last;
 			}
 
 			if (file.handle)
 			{
 				game::mp::StreamFileClose(&file);
 			}
+
+			profile.sound_bytes.fetch_add(total_bytes, std::memory_order_relaxed);
 		}
 
 		void db_read_packed_loaded_sounds_stub(const int unused)
@@ -180,204 +749,1548 @@ namespace optimization
 				return;
 			}
 
-			const auto buffer = static_cast<char*>(VirtualAlloc(nullptr, sound_read_window + 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-			if (!buffer)
+			if (is_enabled(db_async_sound_reads) && !game::environment::is_dedi())
+			{
+				async_sounds.enqueue(*game::g_zoneIndex, game::mp::db_packedLoadedSounds.get(), count);
+				return;
+			}
+
+			const bool prof = is_enabled(db_profile_loads);
+			const auto t0 = prof ? load_clock::now() : load_clock::time_point{};
+
+			async_sounds.ensure_buffers();
+			if (!async_sounds.bufs[0])
 			{
 				game::mp::DB_ReadPackedLoadedSounds(unused);
 				return;
 			}
 
-			read_packed_loaded_sounds(game::mp::db_packedLoadedSounds.get(), count, buffer);
-			VirtualFree(buffer, 0, MEM_RELEASE);
+			read_packed_loaded_sounds_sync(
+				game::mp::db_packedLoadedSounds.get(), count, reinterpret_cast<char*>(async_sounds.bufs[0]));
+
+			if (prof)
+			{
+				profile.sound_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+			}
 		}
 
-		/*
-			zone prefaulting (db_prefaultZoneMemory)
-		*/
-		DWORD WINAPI zone_prefault_worker(LPVOID)
+		std::uint64_t sd_start_alias_stub(void* channel, const int index, const unsigned int start_msec)
 		{
-			auto& p = zone_prefault;
-			while (true)
+			if (async_sounds.has_pending() && channel != nullptr)
 			{
-				std::pair<volatile char*, std::size_t> range{};
+				auto* alias = *reinterpret_cast<std::uint8_t**>(channel);
+				if (alias != nullptr)
 				{
-					std::unique_lock lock(p.mutex);
-					p.busy = false;
-					p.cv.notify_all();
-					p.cv.wait(lock, [&] { return !p.ranges.empty(); });
-					range = p.ranges.front();
-					p.ranges.pop_front();
-					p.busy = true;
+					const bool is_ram = static_cast<unsigned int>(index - 0x60) > 0xD;
+					const bool is_primed = !is_ram &&
+						((*reinterpret_cast<std::uint32_t*>(alias + 0x64) & 0x30000) == 0x30000) &&
+						start_msec == 0;
+
+					if (is_ram || is_primed)
+					{
+						const auto* sound_file = *reinterpret_cast<std::uint8_t* const*>(alias + 0x20);
+						if (sound_file != nullptr)
+						{
+							auto* load_snd = *reinterpret_cast<game::PackedLoadedSound* const*>(sound_file + 0x8);
+							if (load_snd != nullptr &&
+								std::atomic_ref<std::uint16_t>(load_snd->fileIndex).load(std::memory_order_acquire) != 0)
+							{
+								return 0xFFFFFFFFULL;
+							}
+						}
+					}
 				}
-
-				for (std::size_t offset = 0; offset < range.second && !p.cancel.load(std::memory_order_relaxed); offset += 0x1000)
-				{
-					_InterlockedOr8(const_cast<char*>(range.first + offset), 0);
-				}
 			}
+
+			return sd_start_alias_hook.invoke<std::uint64_t>(channel, index, start_msec);
 		}
 
-		void zone_prefault_add(char* base, const std::size_t size)
+		void sys_temp_priority_begin_stub(void* temp_priority)
 		{
-			auto& p = zone_prefault;
-			std::lock_guard _(p.mutex);
-			if (!p.started)
+			if (GetCurrentThreadId() == loader_thread.load(std::memory_order_relaxed))
 			{
-				const auto thread = CreateThread(nullptr, 0, zone_prefault_worker, nullptr, 0, nullptr);
-				if (!thread)
-				{
-					return;
-				}
-
-				CloseHandle(thread);
-				p.started = true;
+				*reinterpret_cast<void**>(temp_priority) = nullptr;
+				*reinterpret_cast<int*>(static_cast<std::uint8_t*>(temp_priority) + 8) = 0;
+				return;
 			}
 
-			p.ranges.emplace_back(base, size);
-			p.cv.notify_all();
+			sys_temp_priority_begin_hook.invoke<void>(temp_priority);
 		}
 
-		void zone_prefault_stop()
+		void reset_xblock_state()
 		{
-			auto& p = zone_prefault;
-			p.loader_id = 0;
-
-			std::unique_lock lock(p.mutex);
-			p.ranges.clear();
-			p.cancel = true;
-			p.cv.wait(lock, [&] { return !p.busy; });
-			p.cancel = false;
-		}
-
-		std::uint64_t pmem_commit_memory_stub(game::PMemRange* range)
-		{
-			const auto result = pmem_commit_memory_hook.invoke<std::uint64_t>(range);
-			if (result)
-			{
-				console::error("Failed to commit 0x%llX bytes of zone memory at %p (error %lu)\n",
-					static_cast<std::uint64_t>(range->blocks) << 16, range->base, GetLastError());
-			}
-
-			if (!result && zone_prefault.loader_id == GetCurrentThreadId())
-			{
-				zone_prefault_add(range->base, static_cast<std::size_t>(range->blocks) << 16);
-			}
-
-			return result;
-		}
-
-		std::uint64_t pmem_decommit_memory_stub(const std::uint64_t a1, const std::uint64_t a2, const std::uint64_t a3, const std::uint64_t a4)
-		{
-			zone_prefault_stop();
-			return pmem_decommit_memory_hook.invoke<std::uint64_t>(a1, a2, a3, a4);
+			auto* state = reinterpret_cast<xblock_state_t*>(addr_g_lzxDecmpContext);
+			state->uncomp_size_left = 0;
+			state->current_uncomp_data_size = 0;
+			state->current_uncomp_data_ptr = 0;
+			state->pending_size = 0;
+			state->pending_padding = 0;
+			state->header_compressed_size = 0;
+			state->header_uncompressed_size = 0;
 		}
 
 		void db_load_x_file_stub(const char* name, void* zone, void* memory, const bool flag)
 		{
-			const auto prefault = db_prefault_zone_memory && db_prefault_zone_memory->current.enabled;
+			const bool prefault = is_enabled(db_prefault_zone_memory);
 			zone_prefault.armed = prefault;
 			zone_prefault.body_left = 0;
 			zone_prefault.loader_id = prefault ? GetCurrentThreadId() : 0;
+			in_db_load_x_file.store(true, std::memory_order_release);
+			shader_sys.compiled_count.store(0, std::memory_order_relaxed);
+			reset_xblock_state();
 
 			game::mp::DB_LoadXFile(name, zone, memory, flag);
 
+			shader_sys.wait_all();
+			zone_pipeline.stop();
+			reset_xblock_state();
+			in_db_load_x_file.store(false, std::memory_order_release);
 			zone_prefault.armed = false;
-			zone_prefault_stop();
+			zone_prefault.stop();
 		}
 
 		unsigned int db_read_x_file_stub(unsigned char* pos, const std::uint64_t size, const int image_copy)
 		{
-			const auto result = db_read_x_file_hook.invoke<unsigned int>(pos, size, image_copy);
-			if (loader_thread != GetCurrentThreadId())
+			const bool is_loader = (GetCurrentThreadId() == loader_thread.load(std::memory_order_relaxed));
+
+			if (is_loader && zone_pipeline.active.load(std::memory_order_acquire) && !image_copy)
 			{
-				return result;
+				const auto cur_c = zone_pipeline.consumed.load(std::memory_order_relaxed);
+				const auto rem = zone_pipeline.total_size - cur_c;
+				const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(size, rem));
+				if (take > 0)
+				{
+					zone_pipeline.read(pos, take);
+				}
+
+				if (cur_c + take >= zone_pipeline.total_size ||
+					zone_pipeline.error.load(std::memory_order_acquire))
+				{
+					zone_pipeline.stop();
+					zone_prefault.stop();
+				}
+
+				if (size > take)
+				{
+					return db_read_x_file_hook.invoke<unsigned int>(pos + take, size - take, image_copy);
+				}
+
+				return 0;
 			}
 
-			auto& p = zone_prefault;
-			if (p.body_left)
+			const auto result = db_read_x_file_hook.invoke<unsigned int>(pos, size, image_copy);
+			if (is_loader && zone_prefault.body_left)
 			{
-				p.body_left -= std::min(size, p.body_left);
-				if (!p.body_left)
+				zone_prefault.body_left -= std::min(size, zone_prefault.body_left);
+				if (!zone_prefault.body_left)
 				{
-					zone_prefault_stop();
-				}
-			}
-			else if (p.armed)
-			{
-				p.armed = false;
-				if (size == xfile_header_size && !image_copy)
-				{
-					p.body_left = *reinterpret_cast<std::uint64_t*>(pos);
+					zone_prefault.stop();
 				}
 			}
 
 			return result;
 		}
 
-		/*
-			signed zones hash every 16 KB chunk of the compressed stream with LibTomCrypt's portable sha256 (~250 MB/s). CNG uses the CPU's SHA 
-			instructions when available instead
-		*/
-		int verify_zone_chunk(const std::uint8_t* expected, const std::uint8_t* data)
+		unsigned int db_read_xfile_header_stub(unsigned char* pos, const std::uint64_t size, const int image_copy)
 		{
-			constexpr auto chunk_size = 0x4000;
+			const auto result = db_read_x_file_hook.invoke<unsigned int>(pos, size, image_copy);
 
-			if (db_verify_zone_hashes && !db_verify_zone_hashes->current.enabled)
+			if (size == xfile_header_size && !image_copy)
 			{
-				return 0;
+				const auto body_size = *reinterpret_cast<const std::uint64_t*>(pos);
+				if (zone_prefault.armed)
+				{
+					zone_prefault.armed = false;
+					zone_prefault.body_left = body_size;
+				}
+
+				auto* g_load = reinterpret_cast<db_load_data_t*>(addr_g_load);
+				if (is_enabled(db_parallel_zone_load) &&
+					body_size >= zone_pipeline_t::min_zone_bytes &&
+					body_size < (1ULL << 36) &&
+					g_load->file != nullptr && g_load->file->handle != nullptr &&
+					*game::g_compressor == 4)
+				{
+					zone_pipeline.start(body_size);
+				}
 			}
 
-			static const auto algorithm = []() -> BCRYPT_ALG_HANDLE
-			{
-				BCRYPT_ALG_HANDLE handle{};
-				return BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&handle, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) ? handle : nullptr;
-			}();
+			return result;
+		}
 
-			std::uint8_t digest[32]{};
-			if (!algorithm || !BCRYPT_SUCCESS(BCryptHash(algorithm, nullptr, 0, const_cast<PUCHAR>(data), chunk_size, digest, sizeof(digest))))
+		bool is_boot_finishing_zone(const char* name)
+		{
+			return std::strcmp(name, "mp_vlobby_room") == 0 ||
+				std::strcmp(name, "mp_vlobby_room_path") == 0 ||
+				(std::strncmp(name, "mp_", 3) == 0 &&
+					std::strstr(name, "_tr") == nullptr &&
+					std::strstr(name, "_load") == nullptr);
+		}
+	}
+
+	void worker_pool_t::ensure_started()
+	{
+		std::lock_guard _(mutex);
+		if (started)
+		{
+			return;
+		}
+
+		const auto hw = std::thread::hardware_concurrency();
+		const auto count = std::clamp<std::size_t>(hw > 1 ? hw - 1 : 2, 2, 8);
+		for (std::size_t i = 0; i < count; ++i)
+		{
+			std::thread([this]()
 			{
-				alignas(16) std::uint8_t state[0x100]{};
-				game::mp::sha256_init(state);
-				game::mp::sha256_process(state, data, chunk_size);
-				game::mp::sha256_done(state, digest);
+				while (true)
+				{
+					std::function<void()> job;
+					{
+						std::unique_lock lock(mutex);
+						cv.wait(lock, [this] { return !tasks.empty(); });
+						job = std::move(tasks.front());
+						tasks.pop_front();
+					}
+					job();
+				}
+			}).detach();
+		}
+		started = true;
+	}
+
+	void worker_pool_t::enqueue(std::function<void()> job)
+	{
+		ensure_started();
+		{
+			std::lock_guard _(mutex);
+			tasks.push_back(std::move(job));
+		}
+		cv.notify_one();
+	}
+
+	void aes_ni_ctx_t::init()
+	{
+		if (initialized)
+		{
+			return;
+		}
+		initialized = true;
+
+		int cpu_info[4]{};
+		__cpuid(cpu_info, 1);
+		if ((cpu_info[2] & (1 << 25)) == 0)
+		{
+			return;
+		}
+
+		const auto* skey = reinterpret_cast<const std::uint8_t*>(addr_rijndael_skey);
+		const auto* dK = reinterpret_cast<const std::uint32_t*>(skey + 0xF0);
+		const int nr = *reinterpret_cast<const int*>(skey + 0x1E0);
+		if (nr != 10 && nr != 12 && nr != 14)
+		{
+			return;
+		}
+
+		rounds = nr;
+		for (int r = 0; r <= nr; ++r)
+		{
+			const auto w0 = _byteswap_ulong(dK[r * 4 + 0]);
+			const auto w1 = _byteswap_ulong(dK[r * 4 + 1]);
+			const auto w2 = _byteswap_ulong(dK[r * 4 + 2]);
+			const auto w3 = _byteswap_ulong(dK[r * 4 + 3]);
+			dec_rk[r] = _mm_set_epi32(
+				static_cast<int>(w3), static_cast<int>(w2),
+				static_cast<int>(w1), static_cast<int>(w0));
+		}
+
+		alignas(16) std::uint8_t test_in[16]{
+			0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+			0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10
+		};
+		alignas(16) std::uint8_t ref_out[16]{};
+		alignas(16) std::uint8_t simd_out[16]{};
+
+		if (game::mp::rijndael_ecb_decrypt(test_in, ref_out, skey) != 0)
+		{
+			return;
+		}
+
+		decrypt_block_raw(test_in, simd_out);
+		available = (std::memcmp(ref_out, simd_out, 16) == 0);
+	}
+
+	void aes_ni_ctx_t::decrypt_block_raw(const std::uint8_t* ct, std::uint8_t* pt) const
+	{
+		__m128i m = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ct));
+		m = _mm_xor_si128(m, dec_rk[0]);
+		for (int r = 1; r < rounds; ++r)
+		{
+			m = _mm_aesdec_si128(m, dec_rk[r]);
+		}
+		m = _mm_aesdeclast_si128(m, dec_rk[rounds]);
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(pt), m);
+	}
+
+	void aes_ni_ctx_t::decrypt_block(const std::uint8_t* ct, std::uint8_t* pt) const
+	{
+		const auto* q = reinterpret_cast<const std::uint64_t*>(ct);
+		if (q[0] == 0 && q[1] == 0)
+		{
+			std::memset(pt, 0, 16);
+			return;
+		}
+
+		if (available)
+		{
+			decrypt_block_raw(ct, pt);
+		}
+		else
+		{
+			game::mp::rijndael_ecb_decrypt(ct, pt, reinterpret_cast<const void*>(addr_rijndael_skey));
+		}
+	}
+
+	void zone_prefault_t::add(char* base, const std::size_t size)
+	{
+		std::lock_guard _(mutex);
+		if (!started)
+		{
+			std::thread([this]() { worker_loop(); }).detach();
+			started = true;
+		}
+
+		ranges.emplace_back(base, size);
+		cv.notify_one();
+	}
+
+	void zone_prefault_t::stop()
+	{
+		loader_id = 0;
+
+		std::unique_lock lock(mutex);
+		ranges.clear();
+		cancel = true;
+		cv.wait(lock, [this] { return !busy; });
+		cancel = false;
+	}
+
+	void zone_prefault_t::worker_loop()
+	{
+		while (true)
+		{
+			std::pair<volatile char*, std::size_t> range{};
+			{
+				std::unique_lock lock(mutex);
+				busy = false;
+				cv.notify_all();
+				cv.wait(lock, [this] { return !ranges.empty(); });
+				range = ranges.front();
+				ranges.pop_front();
+				busy = true;
 			}
 
-			return std::memcmp(expected, digest, sizeof(digest));
+			for (std::size_t off = 0; off < range.second && !cancel.load(std::memory_order_relaxed); off += sector_size)
+			{
+				_InterlockedOr8(const_cast<char*>(range.first + off), 0);
+			}
+		}
+	}
+
+	void zone_pipeline_t::ensure_buffers()
+	{
+		if (!ring)
+		{
+			ring = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, ring_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+		}
+		if (!comp_stage)
+		{
+			comp_stage = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, comp_stage_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+		}
+		if (!wrap_scratch)
+		{
+			wrap_scratch = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, max_uncomp_block, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+		}
+	}
+
+	void zone_pipeline_t::publish_produced(const std::uint64_t new_pos)
+	{
+		produced.store(new_pos, std::memory_order_seq_cst);
+		if (consumer_waiting.load(std::memory_order_seq_cst))
+		{
+			produced.notify_one();
+		}
+	}
+
+	bool zone_pipeline_t::refill_raw_stage(db_load_data_t* g_load)
+	{
+		if (g_load->stream.avail_in > 0)
+		{
+			return true;
+		}
+		if (*reinterpret_cast<volatile int*>(addr_g_loadOutstandingRead) == 0)
+		{
+			return false;
 		}
 
-		void* verify_zone_chunk_stub(const std::size_t resume)
+		db_wait_x_file_stage_stub();
+		if (g_load->read_size != 0)
 		{
-			return utils::hook::assemble([resume](utils::hook::assembler& a)
-			{
-				a.mov(rcx, rbx); // rbx holds the expected hash
-				a.mov(rdx, r12); // r12 has the chunk
-				a.call_aligned(verify_zone_chunk);
-				a.jmp(resume);
-			});
+			db_read_x_file_stage_stub();
 		}
+		return g_load->stream.avail_in > 0;
+	}
+
+	bool zone_pipeline_t::pull_verified_bytes(std::uint8_t* dst, std::size_t need)
+	{
+		auto* g_load = reinterpret_cast<db_load_data_t*>(addr_g_load);
+		auto* auth = reinterpret_cast<db_auth_state_t*>(addr_g_dbAuthState);
+
+		while (need > 0)
+		{
+			if (auth->inflate_active == 0)
+			{
+				if (!refill_raw_stage(g_load))
+				{
+					return false;
+				}
+				const auto take = std::min<std::size_t>(need, g_load->stream.avail_in);
+				std::memcpy(dst, g_load->stream.next_in, take);
+				g_load->stream.next_in += take;
+				g_load->stream.avail_in -= static_cast<std::uint32_t>(take);
+				g_load->stream.total_in += static_cast<std::uint32_t>(take);
+				dst += take;
+				need -= take;
+				continue;
+			}
+
+			while (auth->auth_stream.avail_in == 0)
+			{
+				if (auth->accum < 0x4000)
+				{
+					if (!refill_raw_stage(g_load))
+					{
+						return false;
+					}
+					const auto take = std::min<std::size_t>(0x4000 - auth->accum, g_load->stream.avail_in);
+					std::memcpy(auth->in + auth->accum, g_load->stream.next_in, take);
+					g_load->stream.next_in += take;
+					g_load->stream.avail_in -= static_cast<std::uint32_t>(take);
+					g_load->stream.total_in += static_cast<std::uint32_t>(take);
+					auth->accum += static_cast<std::uint32_t>(take);
+					if (auth->accum < 0x4000)
+					{
+						continue;
+					}
+				}
+
+				if (auth->hash_table_index == 0)
+				{
+					return false;
+				}
+
+				if (auth->block_hash_index == 0)
+				{
+					const auto* expected = auth->master_table + 32 * (auth->hash_table_index - 1);
+					if (verify_zone_chunk(expected, auth->in) != 0)
+					{
+						return false;
+					}
+					std::memcpy(auth->block_table, auth->in, 0x4000);
+					auth->block_hash_index = 1;
+					auth->accum = 0;
+					continue;
+				}
+
+				const auto* expected = auth->block_table + 32 * (auth->block_hash_index - 1);
+				if (verify_zone_chunk(expected, auth->in) != 0)
+				{
+					return false;
+				}
+				if (++auth->block_hash_index == 513)
+				{
+					++auth->hash_table_index;
+					auth->block_hash_index = 0;
+				}
+
+				auth->auth_stream.next_in = auth->in;
+				auth->auth_stream.avail_in = 0x4000;
+				auth->accum = 0x4000;
+			}
+
+			const auto take = std::min<std::size_t>(need, auth->auth_stream.avail_in);
+			std::memcpy(dst, auth->auth_stream.next_in, take);
+			auth->auth_stream.next_in += take;
+			auth->auth_stream.avail_in -= static_cast<std::uint32_t>(take);
+			if (auth->auth_stream.avail_in == 0)
+			{
+				auth->auth_stream.next_in = nullptr;
+				auth->accum = 0;
+			}
+			dst += take;
+			need -= take;
+		}
+
+		return true;
+	}
+
+	void zone_pipeline_t::write_to_ring(const std::uint8_t* src, const std::size_t len, const std::uint64_t pos)
+	{
+		const auto idx = static_cast<std::size_t>(pos & ring_mask);
+		const auto first = std::min(len, ring_size - idx);
+		std::memcpy(ring + idx, src, first);
+		if (len > first)
+		{
+			std::memcpy(ring, src + first, len - first);
+		}
+	}
+
+	void zone_pipeline_t::wait_for_ring_space(const std::uint64_t need)
+	{
+		const auto cur_p = produced.load(std::memory_order_relaxed);
+		while (!cancel.load(std::memory_order_relaxed))
+		{
+			auto cur_c = consumed.load(std::memory_order_acquire);
+			if (ring_size - (cur_p - cur_c) >= need)
+			{
+				return;
+			}
+
+			producer_waiting.store(true, std::memory_order_seq_cst);
+			cur_c = consumed.load(std::memory_order_seq_cst);
+			if (ring_size - (cur_p - cur_c) < need && !cancel.load(std::memory_order_relaxed))
+			{
+				consumed.wait(cur_c, std::memory_order_relaxed);
+			}
+			producer_waiting.store(false, std::memory_order_relaxed);
+		}
+	}
+
+	void zone_pipeline_t::signal_error()
+	{
+		error.store(true, std::memory_order_seq_cst);
+		produced.notify_all();
+	}
+
+	void zone_pipeline_t::run_job()
+	{
+		auto* g_load = reinterpret_cast<db_load_data_t*>(addr_g_load);
+		auto* state = reinterpret_cast<xblock_state_t*>(addr_g_lzxDecmpContext);
+		auto* auth = reinterpret_cast<db_auth_state_t*>(addr_g_dbAuthState);
+		const auto lz4_fn = game::mp::DB_Block_DecompressLZ4;
+		const bool prof = is_enabled(db_profile_loads);
+
+		struct lz4_block_desc_t
+		{
+			std::uint32_t comp_offset;
+			std::uint32_t comp_size;
+			std::uint32_t uncomp_size;
+			std::uint64_t ring_pos;
+		};
+		lz4_block_desc_t batch[max_batch_blocks]{};
+
+		while (!cancel.load(std::memory_order_relaxed))
+		{
+			const auto cur_p = produced.load(std::memory_order_relaxed);
+			if (cur_p >= total_size)
+			{
+				break;
+			}
+
+			const std::uint64_t left = total_size - cur_p;
+
+			if (state->current_uncomp_data_ptr < state->current_uncomp_data_size)
+			{
+				const std::size_t avail = state->current_uncomp_data_size - state->current_uncomp_data_ptr;
+				const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(avail, left));
+				wait_for_ring_space(take);
+				if (cancel.load(std::memory_order_relaxed))
+				{
+					break;
+				}
+
+				write_to_ring(state->current_uncomp_data + state->current_uncomp_data_ptr, take, cur_p);
+				state->current_uncomp_data_ptr += static_cast<std::uint32_t>(take);
+				state->uncomp_size_left -= static_cast<std::int64_t>(take);
+				publish_produced(cur_p + take);
+				continue;
+			}
+
+			const bool can_batch =
+				*game::g_compressor == 4 &&
+				state->decompression_func == lz4_fn &&
+				state->pending_size == 0 &&
+				state->header_compressed_size == 0 &&
+				state->uncomp_size_left > 0 &&
+				left >= max_uncomp_block;
+
+			if (can_batch)
+			{
+				std::size_t batch_count = 0;
+				std::size_t stage_off = 0;
+				std::uint64_t batch_uncomp = 0;
+				std::int64_t sim_left = state->uncomp_size_left;
+				bool ok = true;
+
+				while (batch_count < max_batch_blocks && sim_left > 0 && cur_p + batch_uncomp < total_size)
+				{
+					std::uint32_t hdr[2]{};
+					if (!pull_verified_bytes(reinterpret_cast<std::uint8_t*>(hdr), 8))
+					{
+						ok = false;
+						break;
+					}
+
+					const std::uint32_t comp_size = hdr[0];
+					const std::uint32_t uncomp_size = hdr[1];
+					const std::uint32_t padded = (comp_size + 3u) & ~3u;
+
+					if (comp_size == 0 || padded > max_comp_block || uncomp_size == 0 || uncomp_size > max_uncomp_block ||
+						static_cast<std::int64_t>(uncomp_size) > sim_left ||
+						cur_p + batch_uncomp + uncomp_size > total_size ||
+						stage_off + padded > comp_stage_size)
+					{
+						std::memcpy(state->pending_data, hdr, 8);
+						state->pending_size = 8;
+						state->header_compressed_size = 0;
+						state->header_uncompressed_size = 0;
+						break;
+					}
+
+					if (!pull_verified_bytes(comp_stage + stage_off, padded))
+					{
+						ok = false;
+						break;
+					}
+
+					batch[batch_count++] = {
+						static_cast<std::uint32_t>(stage_off),
+						comp_size,
+						uncomp_size,
+						cur_p + batch_uncomp
+					};
+
+					stage_off += padded;
+					batch_uncomp += uncomp_size;
+					sim_left -= static_cast<std::int64_t>(uncomp_size);
+				}
+
+				if (batch_count > 0)
+				{
+					wait_for_ring_space(batch_uncomp);
+					if (cancel.load(std::memory_order_relaxed))
+					{
+						break;
+					}
+
+					const auto t0 = prof ? load_clock::now() : load_clock::time_point{};
+					std::atomic<bool> lz4_failed{false};
+
+					worker_pool.parallel_for(batch_count, [&](const std::size_t idx)
+					{
+						const auto& b = batch[idx];
+						const auto ridx = static_cast<std::size_t>(b.ring_pos & ring_mask);
+						const bool wraps = (ridx + b.uncomp_size) > ring_size;
+						std::uint8_t* dst = wraps ? wrap_scratch : (ring + ridx);
+
+						if (lz4_fn(comp_stage + b.comp_offset, dst, static_cast<int>(b.comp_size), static_cast<int>(b.uncomp_size)) == 0)
+						{
+							lz4_failed.store(true, std::memory_order_relaxed);
+							return;
+						}
+
+						if (wraps)
+						{
+							write_to_ring(wrap_scratch, b.uncomp_size, b.ring_pos);
+						}
+					});
+
+					if (prof)
+					{
+						profile.lz4_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+					}
+
+					if (lz4_failed.load(std::memory_order_relaxed))
+					{
+						signal_error();
+						break;
+					}
+
+					state->uncomp_size_left -= static_cast<std::int64_t>(batch_uncomp);
+					publish_produced(cur_p + batch_uncomp);
+					continue;
+				}
+
+				if (!ok)
+				{
+					signal_error();
+					break;
+				}
+			}
+
+			if (g_load->stream.avail_in == 0 &&
+				*reinterpret_cast<volatile int*>(addr_g_loadOutstandingRead) == 0 &&
+				state->current_uncomp_data_ptr >= state->current_uncomp_data_size &&
+				(auth->inflate_active == 0 || auth->auth_stream.avail_in == 0))
+			{
+				signal_error();
+				break;
+			}
+
+			const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(left, fallback_chunk));
+			wait_for_ring_space(chunk);
+			if (cancel.load(std::memory_order_relaxed))
+			{
+				break;
+			}
+
+			const auto ridx = static_cast<std::size_t>(cur_p & ring_mask);
+			const auto contiguous = std::min(chunk, ring_size - ridx);
+
+			db_read_x_file_hook.invoke<unsigned int>(ring + ridx, contiguous, 0);
+			publish_produced(cur_p + contiguous);
+		}
+	}
+
+	void zone_pipeline_t::worker_loop()
+	{
+		pipeline_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
+
+		while (true)
+		{
+			{
+				std::unique_lock lock(mutex);
+				worker_busy = false;
+				cv.notify_all();
+				cv.wait(lock, [this] { return running; });
+				worker_busy = true;
+			}
+
+			run_job();
+
+			{
+				std::lock_guard _(mutex);
+				running = false;
+				worker_busy = false;
+				cv.notify_all();
+			}
+			produced.notify_all();
+		}
+	}
+
+	void zone_pipeline_t::start(const std::uint64_t body_size)
+	{
+		ensure_buffers();
+		if (!ring || !comp_stage || !wrap_scratch)
+		{
+			return;
+		}
+
+		std::lock_guard _(mutex);
+		if (!started)
+		{
+			std::thread([this]() { worker_loop(); }).detach();
+			started = true;
+		}
+
+		total_size = body_size;
+		cached_produced = 0;
+		produced.store(0, std::memory_order_relaxed);
+		consumed.store(0, std::memory_order_relaxed);
+		producer_waiting.store(false, std::memory_order_relaxed);
+		consumer_waiting.store(false, std::memory_order_relaxed);
+		cancel.store(false, std::memory_order_relaxed);
+		error.store(false, std::memory_order_relaxed);
+		active.store(true, std::memory_order_release);
+		running = true;
+		cv.notify_one();
+	}
+
+	void zone_pipeline_t::stop()
+	{
+		std::unique_lock lock(mutex);
+		if (!active.load(std::memory_order_relaxed) && !running && !worker_busy)
+		{
+			return;
+		}
+
+		cancel.store(true, std::memory_order_relaxed);
+		active.store(false, std::memory_order_release);
+		consumed.store(total_size, std::memory_order_seq_cst);
+		consumed.notify_all();
+		cv.notify_all();
+		cv.wait(lock, [this] { return !running && !worker_busy; });
+		cancel.store(false, std::memory_order_relaxed);
+	}
+
+	void zone_pipeline_t::read(std::uint8_t* dst, const std::size_t size)
+	{
+		auto cur_c = consumed.load(std::memory_order_relaxed);
+		std::size_t left = size;
+
+		if (cur_c + left <= cached_produced)
+		{
+			const auto ridx = static_cast<std::size_t>(cur_c & ring_mask);
+			const auto first = std::min(left, ring_size - ridx);
+			std::memcpy(dst, ring + ridx, first);
+			if (left > first)
+			{
+				std::memcpy(dst + first, ring, left - first);
+			}
+
+			consumed.store(cur_c + left, std::memory_order_seq_cst);
+			if (producer_waiting.load(std::memory_order_seq_cst))
+			{
+				consumed.notify_one();
+			}
+			return;
+		}
+
+		while (left > 0)
+		{
+			auto cur_p = produced.load(std::memory_order_acquire);
+			while (cur_p == cur_c)
+			{
+				if (error.load(std::memory_order_acquire) || !active.load(std::memory_order_acquire))
+				{
+					return;
+				}
+
+				consumer_waiting.store(true, std::memory_order_seq_cst);
+				cur_p = produced.load(std::memory_order_seq_cst);
+				if (cur_p == cur_c && !error.load(std::memory_order_acquire) && active.load(std::memory_order_acquire))
+				{
+					produced.wait(cur_p, std::memory_order_relaxed);
+					cur_p = produced.load(std::memory_order_acquire);
+				}
+				consumer_waiting.store(false, std::memory_order_relaxed);
+			}
+
+			cached_produced = cur_p;
+
+			const auto avail = static_cast<std::size_t>(cur_p - cur_c);
+			const auto take = std::min(left, avail);
+			const auto ridx = static_cast<std::size_t>(cur_c & ring_mask);
+			const auto first = std::min(take, ring_size - ridx);
+
+			std::memcpy(dst, ring + ridx, first);
+			if (take > first)
+			{
+				std::memcpy(dst + first, ring, take - first);
+			}
+
+			dst += take;
+			left -= take;
+			cur_c += take;
+			consumed.store(cur_c, std::memory_order_seq_cst);
+			if (producer_waiting.load(std::memory_order_seq_cst))
+			{
+				consumed.notify_one();
+			}
+		}
+	}
+
+	std::uint8_t* bytecode_arena_t::copy(const void* src, const std::size_t size)
+	{
+		const auto aligned = static_cast<std::size_t>(align_up(size, 16));
+		if (aligned > chunk_size)
+		{
+			return nullptr;
+		}
+
+		if (current_chunk >= chunks.size() || current_offset + aligned > chunk_size)
+		{
+			if (current_chunk < chunks.size() && current_offset > 0)
+			{
+				++current_chunk;
+			}
+			current_offset = 0;
+
+			if (current_chunk >= chunks.size())
+			{
+				auto* mem = static_cast<std::uint8_t*>(
+					VirtualAlloc(nullptr, chunk_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+				if (!mem)
+				{
+					return nullptr;
+				}
+				chunks.push_back(mem);
+			}
+		}
+
+		auto* dst = chunks[current_chunk] + current_offset;
+		current_offset += aligned;
+		std::memcpy(dst, src, size);
+		return dst;
+	}
+
+	void bytecode_arena_t::reset()
+	{
+		current_chunk = 0;
+		current_offset = 0;
+	}
+
+	void shader_system_t::compile_sync(const game::XAssetType type, const void* bytecode,
+	                         const std::uint32_t size, void** out_prog)
+	{
+		auto* device = *game::d3d11_device;
+		if (!device || !bytecode || size == 0)
+		{
+			*out_prog = nullptr;
+			return;
+		}
+
+		switch (type)
+		{
+		case game::ASSET_TYPE_VERTEXSHADER:
+			device->CreateVertexShader(bytecode, size, nullptr, reinterpret_cast<ID3D11VertexShader**>(out_prog));
+			break;
+		case game::ASSET_TYPE_PIXELSHADER:
+			device->CreatePixelShader(bytecode, size, nullptr, reinterpret_cast<ID3D11PixelShader**>(out_prog));
+			break;
+		case game::ASSET_TYPE_HULLSHADER:
+			device->CreateHullShader(bytecode, size, nullptr, reinterpret_cast<ID3D11HullShader**>(out_prog));
+			break;
+		case game::ASSET_TYPE_DOMAINSHADER:
+			device->CreateDomainShader(bytecode, size, nullptr, reinterpret_cast<ID3D11DomainShader**>(out_prog));
+			break;
+		case game::ASSET_TYPE_COMPUTESHADER:
+			device->CreateComputeShader(bytecode, size, nullptr, reinterpret_cast<ID3D11ComputeShader**>(out_prog));
+			break;
+		default:
+			*out_prog = nullptr;
+			break;
+		}
+	}
+
+	void shader_system_t::flush_pending_sync()
+	{
+		if (!pending.active)
+		{
+			return;
+		}
+
+		const auto p = pending;
+		pending.active = false;
+		auto** out_prog = reinterpret_cast<void**>(static_cast<std::uint8_t*>(p.temp_shader) + 8);
+		compile_sync(p.type, p.bytecode, p.size, out_prog);
+	}
+
+	void shader_system_t::flush_staged_batch()
+	{
+		if (staged_jobs.empty())
+		{
+			return;
+		}
+
+		auto batch = std::make_shared<std::vector<shader_job_t>>(std::move(staged_jobs));
+		staged_jobs.clear();
+		staged_jobs.reserve(batch_size);
+
+		in_flight.fetch_add(1, std::memory_order_acq_rel);
+		worker_pool.enqueue([this, batch = std::move(batch)]()
+		{
+			for (const auto& job : *batch)
+			{
+				compile_sync(job.type, job.bytecode, job.size, job.out_prog);
+			}
+
+			if (in_flight.fetch_sub(1, std::memory_order_acq_rel) == 1)
+			{
+				std::lock_guard _(mutex);
+				cv.notify_all();
+			}
+		});
+	}
+
+	bool shader_system_t::defer(const game::XAssetType type, std::uint64_t* bytecode_ptr, void* shader, const bool check_renderer)
+	{
+		if (!is_enabled(db_parallel_shaders) ||
+			game::environment::is_dedi() ||
+			!in_db_load_x_file.load(std::memory_order_relaxed) ||
+			GetCurrentThreadId() != loader_thread.load(std::memory_order_relaxed) ||
+			*game::d3d11_device == nullptr ||
+			std::strncmp(current_zone, "techsets_", 9) != 0)
+		{
+			return false;
+		}
+
+		if (pending.active)
+		{
+			flush_pending_sync();
+		}
+
+		auto** out_prog = reinterpret_cast<void**>(static_cast<std::uint8_t*>(shader) + 8);
+		*out_prog = nullptr;
+
+		if (!bytecode_ptr || *bytecode_ptr == 0)
+		{
+			return true;
+		}
+
+		if (check_renderer)
+		{
+			const auto* r_load = *reinterpret_cast<game::dvar_t**>(addr_r_loadForRenderer);
+			if (!r_load || !r_load->current.enabled)
+			{
+				return true;
+			}
+		}
+
+		pending.active = true;
+		pending.type = type;
+		pending.temp_shader = shader;
+		pending.bytecode = reinterpret_cast<const void*>(*bytecode_ptr);
+		pending.size = *reinterpret_cast<const std::uint32_t*>(static_cast<std::uint8_t*>(shader) + 24);
+		return true;
+	}
+
+	void shader_system_t::on_linked(const game::XAssetType type, void* pre_header_data, game::XAssetHeader* post_header)
+	{
+		if (!pending.active || pending.type != type || pre_header_data != pending.temp_shader)
+		{
+			return;
+		}
+
+		const auto p = pending;
+		pending.active = false;
+
+		if (!post_header || !post_header->data)
+		{
+			return;
+		}
+
+		auto* dst = static_cast<std::uint8_t*>(post_header->data);
+		auto** out_prog = reinterpret_cast<void**>(dst + 8);
+		const void* bc = *reinterpret_cast<const void**>(dst + 16);
+		const auto sz = *reinterpret_cast<const std::uint32_t*>(dst + 24);
+
+		if (*out_prog != nullptr || bc != p.bytecode || sz != p.size)
+		{
+			return;
+		}
+
+		compiled_count.fetch_add(1, std::memory_order_relaxed);
+
+		const auto* bc_copy = arena.copy(bc, sz);
+		if (!bc_copy)
+		{
+			compile_sync(type, bc, sz, out_prog);
+			return;
+		}
+
+		if (staged_jobs.capacity() < batch_size)
+		{
+			staged_jobs.reserve(batch_size);
+		}
+		staged_jobs.push_back({type, bc_copy, sz, out_prog});
+
+		if (staged_jobs.size() >= batch_size)
+		{
+			flush_staged_batch();
+		}
+	}
+
+	void shader_system_t::wait_all()
+	{
+		flush_pending_sync();
+		flush_staged_batch();
+
+		const bool prof = is_enabled(db_profile_loads);
+		if (in_flight.load(std::memory_order_acquire) > 0)
+		{
+			const auto t0 = prof ? load_clock::now() : load_clock::time_point{};
+
+			std::unique_lock lock(mutex);
+			cv.wait(lock, [this] { return in_flight.load(std::memory_order_acquire) == 0; });
+
+			if (prof)
+			{
+				profile.shader_wait_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+			}
+		}
+
+		if (prof)
+		{
+			profile.shaders_compiled.store(compiled_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		}
+
+		arena.reset();
+	}
+
+	void async_sound_reader_t::ensure_buffers()
+	{
+		for (int i = 0; i < 2; ++i)
+		{
+			if (!bufs[i])
+			{
+				bufs[i] = static_cast<std::uint8_t*>(
+					VirtualAlloc(nullptr, sound_read_window + sector_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+			}
+			if (!ov_events[i])
+			{
+				ov_events[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+			}
+		}
+	}
+
+	game::DB_IFileSysFile* async_sound_reader_t::open_private_pak(const std::uint8_t is_localized, const std::uint16_t file_index)
+	{
+		const int loc_idx = is_localized ? 1 : 0;
+		if (!pak_tables[loc_idx])
+		{
+			pak_tables[loc_idx] = static_cast<game::DB_IFileSysFile**>(
+				VirtualAlloc(nullptr, 0x10000 * sizeof(game::DB_IFileSysFile*), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+			if (!pak_tables[loc_idx])
+			{
+				return nullptr;
+			}
+		}
+
+		return game::mp::StreamFile_OpenPak(pak_tables[loc_idx], 0x10000, 0, file_index, is_localized ? 1 : 0);
+	}
+
+	void async_sound_reader_t::close_private_paks()
+	{
+		const auto db_fs = *game::db_fs;
+		for (int loc = 0; loc < 2; ++loc)
+		{
+			if (!pak_tables[loc])
+			{
+				continue;
+			}
+			for (int i = 0; i < 0x10000; ++i)
+			{
+				if (pak_tables[loc][i] != nullptr)
+				{
+					db_fs->vftbl->Close(db_fs, pak_tables[loc][i]);
+					pak_tables[loc][i] = nullptr;
+				}
+			}
+		}
+	}
+
+	void async_sound_reader_t::mark_sound_done(game::PackedLoadedSound* sound)
+	{
+		std::atomic_ref<std::uint16_t>(sound->fileIndex).store(0, std::memory_order_release);
+		std::lock_guard _(mutex);
+		queued_set.erase(sound);
+	}
+
+	bool async_sound_reader_t::submit_overlapped_read(HANDLE file_handle, const std::uint64_t offset, const std::uint64_t size,
+	                                   void* dst, OVERLAPPED& ov, HANDLE ev)
+	{
+		ResetEvent(ev);
+		std::memset(&ov, 0, sizeof(ov));
+		ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
+		ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+		ov.hEvent = ev;
+
+		if (!ReadFile(file_handle, dst, static_cast<DWORD>(size), nullptr, &ov))
+		{
+			const auto err = GetLastError();
+			return err == ERROR_IO_PENDING || err == ERROR_HANDLE_EOF;
+		}
+		return true;
+	}
+
+	bool async_sound_reader_t::should_yield_to_zone_loads()
+	{
+		if (zone_loads_in_flight.load(std::memory_order_acquire) > 0)
+		{
+			return true;
+		}
+
+		const auto quiet_ms = initial_boot_done.load(std::memory_order_acquire) ? 2000LL : 6000LL;
+		const auto last_end = last_zone_end_ms.load(std::memory_order_acquire);
+		return last_end != 0 && (now_ms() - last_end) < quiet_ms;
+	}
+
+	void async_sound_reader_t::drain_window_copy(const std::vector<game::PackedLoadedSound*>& sounds,
+	                       const sound_window_t& w, const std::uint8_t* buf, const std::uint64_t bytes_read)
+	{
+		const std::uint64_t got = bytes_read > w.skip ? std::min(bytes_read - w.skip, w.length) : 0;
+		const std::uint8_t* data = buf + w.skip;
+		for (int j = w.first; j < w.last; ++j)
+		{
+			auto* snd = sounds[j];
+			const auto rel = snd->offset - w.start_offset;
+			if (rel < got && snd->length)
+			{
+				std::memcpy(snd->dest, data + rel, std::min(snd->length, got - rel));
+			}
+			mark_sound_done(snd);
+		}
+	}
+
+	void async_sound_reader_t::read_large_sound(const std::shared_ptr<sound_batch_t>& batch,
+	                      game::PackedLoadedSound* snd, game::DB_IFileSysFile* handle)
+	{
+		const auto db_fs = *game::db_fs;
+		std::uint64_t done = 0;
+
+		while (done < snd->length && !batch->cancelled.load(std::memory_order_acquire))
+		{
+			const auto piece = std::min(snd->length - done, async_sound_window - sector_size);
+			const auto abs_off = snd->offset + done;
+			const auto aligned_off = align_down(abs_off, sector_size);
+			const auto skip = abs_off - aligned_off;
+			const auto aligned_sz = align_up(skip + piece, sector_size);
+
+			db_fs->vftbl->Read(db_fs, handle, aligned_off, aligned_sz, bufs[0]);
+			std::uint64_t bytes_read = 0;
+			db_fs->vftbl->Tell(db_fs, handle, &bytes_read);
+			const auto got = bytes_read > skip ? std::min(bytes_read - skip, piece) : 0;
+			if (!got)
+			{
+				break;
+			}
+
+			std::memcpy(snd->dest + done, bufs[0] + skip, got);
+			done += got;
+		}
+		mark_sound_done(snd);
+	}
+
+	void async_sound_reader_t::process_batch(const std::shared_ptr<sound_batch_t>& batch)
+	{
+		ensure_buffers();
+		if (!bufs[0])
+		{
+			return;
+		}
+
+		const auto& sounds = batch->sounds;
+		const int count = static_cast<int>(sounds.size());
+		const bool can_double_buf = (bufs[1] != nullptr && ov_events[0] != nullptr && ov_events[1] != nullptr);
+		const auto db_fs = *game::db_fs;
+
+		int i = 0;
+		int current_key = -1;
+		game::DB_IFileSysFile* current_handle = nullptr;
+
+		OVERLAPPED ovs[2]{};
+		sound_window_t wins[2]{};
+		int pending_slot = -1;
+		HANDLE pending_handle = INVALID_HANDLE_VALUE;
+
+		auto finish_pending = [&]()
+		{
+			if (pending_slot < 0)
+			{
+				return;
+			}
+			DWORD transferred = 0;
+			GetOverlappedResult(pending_handle, &ovs[pending_slot], &transferred, TRUE);
+			drain_window_copy(sounds, wins[pending_slot], bufs[pending_slot], transferred);
+			pending_slot = -1;
+		};
+
+		while (i < count)
+		{
+			if (batch->cancelled.load(std::memory_order_acquire))
+			{
+				finish_pending();
+				{
+					std::lock_guard _(mutex);
+					for (int k = i; k < count; ++k)
+					{
+						queued_set.erase(sounds[k]);
+					}
+				}
+				break;
+			}
+
+			if (should_yield_to_zone_loads())
+			{
+				finish_pending();
+				std::unique_lock lock(zone_load_mutex);
+				while (should_yield_to_zone_loads() && !batch->cancelled.load(std::memory_order_acquire))
+				{
+					zone_load_cv.wait_for(lock, std::chrono::milliseconds(200));
+				}
+				continue;
+			}
+
+			auto* first = sounds[i];
+			const int key = make_sound_pak_key(first);
+			if (key != current_key)
+			{
+				finish_pending();
+				current_handle = open_private_pak(first->isLocalized, first->fileIndex);
+				current_key = key;
+			}
+
+			if (!current_handle)
+			{
+				mark_sound_done(first);
+				++i;
+				continue;
+			}
+
+			if (first->length > async_sound_window - sector_size)
+			{
+				finish_pending();
+				read_large_sound(batch, first, current_handle);
+				++i;
+				continue;
+			}
+
+			auto* disk = reinterpret_cast<disk_file_layout_t*>(current_handle);
+			const int cur_slot = (pending_slot == 0) ? 1 : 0;
+			wins[cur_slot] = build_sound_window(sounds.data(), count, i, async_sound_window);
+
+			if (can_double_buf && disk->handle != INVALID_HANDLE_VALUE && disk->handle != nullptr)
+			{
+				const bool issued = submit_overlapped_read(
+					disk->handle, wins[cur_slot].aligned_offset, wins[cur_slot].aligned_size,
+					bufs[cur_slot], ovs[cur_slot], ov_events[cur_slot]);
+				finish_pending();
+
+				if (issued)
+				{
+					pending_slot = cur_slot;
+					pending_handle = disk->handle;
+				}
+				else
+				{
+					for (int j = wins[cur_slot].first; j < wins[cur_slot].last; ++j)
+					{
+						mark_sound_done(sounds[j]);
+					}
+				}
+			}
+			else
+			{
+				db_fs->vftbl->Read(db_fs, current_handle, wins[cur_slot].aligned_offset, wins[cur_slot].aligned_size, bufs[cur_slot]);
+				std::uint64_t bytes_read = 0;
+				db_fs->vftbl->Tell(db_fs, current_handle, &bytes_read);
+				drain_window_copy(sounds, wins[cur_slot], bufs[cur_slot], bytes_read);
+			}
+
+			i = wins[cur_slot].last;
+		}
+
+		finish_pending();
+	}
+
+	void async_sound_reader_t::worker_loop()
+	{
+		if (!SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN))
+		{
+			SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+		}
+
+		while (true)
+		{
+			std::shared_ptr<sound_batch_t> batch;
+			{
+				std::unique_lock lock(mutex);
+				active_batch.reset();
+				busy = false;
+				cv.notify_all();
+				if (queue.empty())
+				{
+					lock.unlock();
+					close_private_paks();
+					lock.lock();
+				}
+				cv.wait(lock, [this] { return !queue.empty(); });
+				batch = std::move(queue.front());
+				queue.pop_front();
+				active_batch = batch;
+				busy = true;
+			}
+
+			process_batch(batch);
+			queued_count.fetch_sub(1, std::memory_order_release);
+		}
+	}
+
+	void async_sound_reader_t::enqueue(const std::uint16_t zone_index, game::PackedLoadedSound* const* sounds, const int count)
+	{
+		auto batch = std::make_shared<sound_batch_t>();
+		batch->zone_index = zone_index;
+		batch->sounds.reserve(count);
+
+		std::uint64_t total_bytes = 0;
+		{
+			std::lock_guard _(mutex);
+			if (!started)
+			{
+				std::thread([this]() { worker_loop(); }).detach();
+				started = true;
+			}
+
+			for (int i = 0; i < count; ++i)
+			{
+				auto* snd = sounds[i];
+				if (snd && snd->fileIndex != 0 && queued_set.insert(snd).second)
+				{
+					batch->sounds.push_back(snd);
+					total_bytes += snd->length;
+				}
+			}
+
+			if (batch->sounds.empty())
+			{
+				return;
+			}
+
+			queued_count.fetch_add(1, std::memory_order_release);
+			queue.push_back(std::move(batch));
+		}
+
+		profile.sound_bg_bytes.fetch_add(total_bytes, std::memory_order_relaxed);
+		cv.notify_one();
+	}
+
+	void async_sound_reader_t::cancel_and_wait_zones(const unsigned short* unload_zones, const unsigned int unload_count)
+	{
+		if (queued_count.load(std::memory_order_acquire) == 0)
+		{
+			return;
+		}
+
+		auto matches = [&](const std::uint16_t z) -> bool
+		{
+			for (unsigned int i = 0; i < unload_count; ++i)
+			{
+				if (unload_zones[i] == z)
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+
+		std::unique_lock lock(mutex);
+		for (auto it = queue.begin(); it != queue.end();)
+		{
+			if (matches((*it)->zone_index))
+			{
+				(*it)->cancelled.store(true, std::memory_order_release);
+				for (auto* snd : (*it)->sounds)
+				{
+					queued_set.erase(snd);
+				}
+				it = queue.erase(it);
+				queued_count.fetch_sub(1, std::memory_order_release);
+			}
+			else
+			{
+				++it;
+			}
+		}
+
+		if (active_batch && matches(active_batch->zone_index))
+		{
+			active_batch->cancelled.store(true, std::memory_order_release);
+			const auto target = active_batch;
+
+			lock.unlock();
+			{
+				std::lock_guard _z(zone_load_mutex);
+				zone_load_cv.notify_all();
+			}
+			lock.lock();
+			cv.wait(lock, [&] { return !busy || active_batch != target; });
+		}
+	}
+
+	bool async_sound_reader_t::has_pending() const
+	{
+		return queued_count.load(std::memory_order_acquire) > 0;
 	}
 
 	void begin_zone_load(const char* zone_name)
 	{
 		strncpy_s(current_zone, zone_name, _TRUNCATE);
 
+		profile.reset();
+		shader_sys.compiled_count.store(0, std::memory_order_relaxed);
 		loader_thread = GetCurrentThreadId();
 		zone_load_start = load_clock::now();
-		++zone_loads_in_flight;
+		last_zone_end_ms.store(now_ms(), std::memory_order_release);
+		zone_loads_in_flight.fetch_add(1, std::memory_order_release);
 	}
 
 	void end_zone_load()
 	{
-		--zone_loads_in_flight;
+		last_zone_end_ms.store(now_ms(), std::memory_order_release);
+		if (!initial_boot_done.load(std::memory_order_relaxed) && is_boot_finishing_zone(current_zone))
+		{
+			initial_boot_done.store(true, std::memory_order_release);
+		}
+
+		const auto remaining = zone_loads_in_flight.fetch_sub(1, std::memory_order_acq_rel) - 1;
 		loader_thread = 0;
 
+		if (remaining <= 0)
+		{
+			std::lock_guard _(zone_load_mutex);
+			zone_load_cv.notify_all();
+		}
+
 		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(load_clock::now() - zone_load_start).count();
-		console::info("Loaded fastfile %s (took %lli ms)\n", current_zone, ms);
+		if (is_enabled(db_profile_loads) && ms >= 5)
+		{
+			const auto io_ms = profile.io_wait_ns.load(std::memory_order_relaxed) / 1'000'000;
+			const auto io_mb = profile.io_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
+			const auto hash_ms = profile.hash_ns.load(std::memory_order_relaxed) / 1'000'000;
+			const auto lz4_ms = profile.lz4_ns.load(std::memory_order_relaxed) / 1'000'000;
+			const auto sh_cnt = profile.shaders_compiled.load(std::memory_order_relaxed);
+			const auto sh_ms = profile.shader_wait_ns.load(std::memory_order_relaxed) / 1'000'000;
+			const auto pak_cnt = profile.pak_count.load(std::memory_order_relaxed);
+			const auto pak_ms = profile.pak_ns.load(std::memory_order_relaxed) / 1'000'000;
+			const auto snd_ms = profile.sound_ns.load(std::memory_order_relaxed) / 1'000'000;
+			const auto snd_mb = profile.sound_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
+			const auto snd_bg_mb = profile.sound_bg_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
+
+			if (snd_bg_mb > 0.0)
+			{
+				console::info(
+					"Loaded fastfile %s (took %lli ms | io %llims/%.1fMB, hash %llims, lz4 %llims, shaders %u/%llims, paks %u/%llims, sounds %llims [bg %.1fMB])\n",
+					current_zone, ms, io_ms, io_mb, hash_ms, lz4_ms, sh_cnt, sh_ms, pak_cnt, pak_ms, snd_ms, snd_bg_mb);
+			}
+			else
+			{
+				console::info(
+					"Loaded fastfile %s (took %lli ms | io %llims/%.1fMB, hash %llims, lz4 %llims, shaders %u/%llims, paks %u/%llims, sounds %llims/%.1fMB)\n",
+					current_zone, ms, io_ms, io_mb, hash_ms, lz4_ms, sh_cnt, sh_ms, pak_cnt, pak_ms, snd_ms, snd_mb);
+			}
+		}
+		else
+		{
+			console::info("Loaded fastfile %s (took %lli ms)\n", current_zone, ms);
+		}
 	}
 
 	bool throttle_streaming()
 	{
-		return zone_loads_in_flight > 0 && db_throttle_streaming_on_load && db_throttle_streaming_on_load->current.enabled;
+		return zone_loads_in_flight.load(std::memory_order_relaxed) > 0 &&
+			is_enabled(db_throttle_streaming_on_load);
+	}
+
+	bool is_zone_loading()
+	{
+		return zone_loads_in_flight.load(std::memory_order_acquire) > 0;
+	}
+
+	void on_asset_linked(const game::XAssetType type, void* pre_header_data,
+	                     game::XAssetHeader* post_header, game::XAssetEntry* /*entry*/)
+	{
+		if (!game::environment::is_sp())
+		{
+			shader_sys.on_linked(type, pre_header_data, post_header);
+		}
+	}
+
+	void before_unload_zones(const unsigned short* unload_zones, const unsigned int unload_count)
+	{
+		if (!game::environment::is_sp())
+		{
+			async_sounds.cancel_and_wait_zones(unload_zones, unload_count);
+		}
 	}
 
 	class component final : public component_interface
@@ -402,13 +2315,54 @@ namespace optimization
 			db_throttle_streaming_on_load = dvars::register_bool("db_throttleStreamingOnLoad",
 				true, game::DVAR_ARCHIVE, "Pause non-urgent image streaming while a fastfile is loading (faster loads, blurry textures meanwhile)");
 
-			// zone body reads
-			utils::hook::call(0x1402C03BD, db_load_x_file_stub); // DB_LoadXFile
-			db_read_x_file_hook.create(game::mp::DB_ReadXFile, db_read_x_file_stub);
+			db_large_read_buffers = dvars::register_bool("db_largeReadBuffers",
+				true, game::DVAR_ARCHIVE, "Use 4 MB double-buffered unbuffered read stages instead of 256 KB");
+
+			db_parallel_zone_load = dvars::register_bool("db_parallelZoneLoad",
+				true, game::DVAR_ARCHIVE, "Pipeline fastfile reading, hashing, and parallel LZ4 decompression ahead of asset loading");
+
+			db_async_sound_reads = dvars::register_bool("db_asyncSoundReads",
+				true, game::DVAR_ARCHIVE, "Stream packed loaded sounds in the background with double-buffered overlapped reads");
+
+			db_parallel_shaders = dvars::register_bool("db_parallelShaders",
+				true, game::DVAR_ARCHIVE, "Compile D3D11 shaders in parallel across worker threads during fastfile load");
+
+			db_fast_pak_headers = dvars::register_bool("db_fastPakHeaders",
+				true, game::DVAR_ARCHIVE, "Decrypt imagefile pak headers using AES-NI with exact-sized reads");
+
+			db_profile_loads = dvars::register_bool("db_profileLoads",
+				true, game::DVAR_ARCHIVE, "Print per-zone timing breakdown (io, hash, lz4, shaders, paks, sounds)");
+
+			large_read_buf = static_cast<std::uint8_t*>(
+				VirtualAlloc(nullptr, 2 * large_read_stage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+
+			// 4 MB double-buffered read stages
+			db_read_x_file_stage_hook.create(game::mp::DB_ReadXFileStage, db_read_x_file_stage_stub);
+			db_wait_x_file_stage_hook.create(game::mp::DB_WaitXFileStage, db_wait_x_file_stage_stub);
+
+			// streaming coalescing gap and lookahead
+			if (*reinterpret_cast<std::uint16_t*>(0x14028E029) == 0x0548 &&
+				*reinterpret_cast<std::uint32_t*>(0x14028E02B) == 0x80000)
+			{
+				utils::hook::set<std::uint32_t>(0x14028E02B, 0x200000);
+			}
+			if (*reinterpret_cast<std::uint16_t*>(0x1402C694B) == 0x0548 &&
+				*reinterpret_cast<std::uint32_t*>(0x1402C694D) == 0x40000)
+			{
+				utils::hook::set<std::uint32_t>(0x1402C694D, 0x400000);
+			}
 
 			// signed zone chunk verification
 			utils::hook::jump(0x14028C70C, verify_zone_chunk_stub(0x14028C746), true);
 			utils::hook::jump(0x14028C7D1, verify_zone_chunk_stub(0x14028C811), true);
+
+			// imagefile pak header parsing
+			utils::hook::call(0x14028DAC5, db_parse_image_file_headers_stub);
+
+			// zone body reads
+			utils::hook::call(0x1402C03BD, db_load_x_file_stub); // DB_LoadXFile
+			utils::hook::call(0x14028D91A, db_read_xfile_header_stub);
+			db_read_x_file_hook.create(game::mp::DB_ReadXFile, db_read_x_file_stub);
 
 			// zone memory prefaulting
 			pmem_commit_memory_hook.create(game::mp::PMem_CommitMemory, pmem_commit_memory_stub);
@@ -416,6 +2370,21 @@ namespace optimization
 
 			// packed loaded sounds
 			utils::hook::call(0x1402C0438, db_read_packed_loaded_sounds_stub); // DB_ReadPackedLoadedSounds
+			sd_start_alias_hook.create(game::mp::SD_StartAlias, sd_start_alias_stub);
+
+			// parallel shader compilation
+			if (!game::environment::is_dedi())
+			{
+				utils::hook::call(0x14029594D, load_create_ps_stub);
+				utils::hook::call(0x140296529, load_create_vs_stub);
+				utils::hook::call(0x140294A6D, load_create_hs_stub);
+				utils::hook::call(0x14029496D, load_create_ds_stub);
+				utils::hook::call(0x14029486D, load_create_cs_stub);
+				utils::hook::call(0x14028DA91, db_free_x_zone_temp_memory_stub);
+			}
+
+			// skip temp priority syscalls on the db thread
+			sys_temp_priority_begin_hook.create(game::mp::Sys_TempPriorityAtLeastNormalBegin, sys_temp_priority_begin_stub);
 		}
 	};
 }

@@ -2,8 +2,27 @@
 #include "game/game.hpp"
 #include <utils/hook.hpp>
 
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
 namespace fastfiles
 {
+	struct fastfile_index_t
+	{
+		std::mutex mutex;
+		std::uint64_t generation = 0;
+		std::string language;
+		std::unordered_map<std::string, std::string> files;
+
+		static std::string to_lower_copy(std::string s);
+
+		void scan_directory(const std::filesystem::path& dir, const std::string& prefix);
+
+		bool lookup(const std::string& rel_key, std::string* out_path);
+	};
+
 	bool exists(const std::string& zone, bool ignore_usermap = false);
 	std::string get_current_fastfile();
 	std::string get_load_state();

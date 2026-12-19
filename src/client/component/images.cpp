@@ -20,18 +20,141 @@ namespace images
 		utils::hook::detour setup_texture_hook;
 		utils::concurrency::container<std::unordered_map<std::string, std::string>> overriden_textures;
 
+		std::mutex image_cache_mutex;
+		std::unordered_map<std::string, std::string> cached_disk_images;
+		std::atomic<std::uint64_t> cached_fs_generation{0};
+		std::atomic<bool> has_overriden_textures{false};
+		std::atomic<bool> has_disk_images{false};
+		std::atomic<bool> cache_dirty{true};
+
+		std::string normalize_stem(std::string stem)
+		{
+			std::transform(stem.begin(), stem.end(), stem.begin(), [](const unsigned char c)
+			{
+				return static_cast<char>(std::tolower(c));
+			});
+			return stem;
+		}
+
+		void refresh_image_cache_locked(const std::uint64_t generation)
+		{
+			cached_disk_images.clear();
+
+			const auto search_paths = filesystem::get_search_paths();
+			for (const auto& search_path : search_paths)
+			{
+				std::error_code ec{};
+				const std::filesystem::path images_dir = std::filesystem::path(search_path) / "images";
+				if (!std::filesystem::is_directory(images_dir, ec))
+				{
+					continue;
+				}
+
+				for (const auto& entry : std::filesystem::recursive_directory_iterator(images_dir, ec))
+				{
+					if (ec || !entry.is_regular_file(ec))
+					{
+						continue;
+					}
+
+					const auto& p = entry.path();
+					auto ext = p.extension().string();
+					std::transform(ext.begin(), ext.end(), ext.begin(), [](const unsigned char c)
+					{
+						return static_cast<char>(std::tolower(c));
+					});
+					if (ext != ".png")
+					{
+						continue;
+					}
+
+					auto rel = std::filesystem::relative(p, images_dir, ec);
+					if (ec)
+					{
+						continue;
+					}
+
+					rel.replace_extension();
+					const auto key = normalize_stem(rel.generic_string());
+					cached_disk_images.try_emplace(key, p.generic_string());
+				}
+			}
+
+			has_disk_images.store(!cached_disk_images.empty(), std::memory_order_release);
+			cached_fs_generation.store(generation, std::memory_order_release);
+			cache_dirty.store(false, std::memory_order_release);
+		}
+
+		void ensure_image_cache()
+		{
+			const auto generation = filesystem::get_generation();
+			if (!cache_dirty.load(std::memory_order_acquire) &&
+				cached_fs_generation.load(std::memory_order_acquire) == generation)
+			{
+				return;
+			}
+
+			std::lock_guard _(image_cache_mutex);
+			const auto gen_now = filesystem::get_generation();
+			if (!cache_dirty.load(std::memory_order_relaxed) &&
+				cached_fs_generation.load(std::memory_order_relaxed) == gen_now)
+			{
+				return;
+			}
+
+			refresh_image_cache_locked(gen_now);
+		}
+
 		std::optional<std::string> load_image(game::GfxImage* image)
 		{
-			std::string data{};
-			overriden_textures.access([&](const std::unordered_map<std::string, std::string>& textures)
+			if (!image || !image->name || !image->name[0])
 			{
-				if (const auto i = textures.find(image->name); i != textures.end())
-				{
-					data = i->second;
-				}
-			});
+				return {};
+			}
 
-			if (data.empty() && !filesystem::read_file(utils::string::va("images/%s.png", image->name), &data))
+			ensure_image_cache();
+
+			const auto has_overrides = has_overriden_textures.load(std::memory_order_acquire);
+			const auto has_disk = has_disk_images.load(std::memory_order_acquire);
+			if (!has_overrides && !has_disk)
+			{
+				return {};
+			}
+
+			std::string data{};
+			if (has_overrides)
+			{
+				overriden_textures.access([&](const std::unordered_map<std::string, std::string>& textures)
+				{
+					if (const auto i = textures.find(image->name); i != textures.end())
+					{
+						data = i->second;
+					}
+				});
+
+				if (!data.empty())
+				{
+					return {std::move(data)};
+				}
+			}
+
+			if (!has_disk)
+			{
+				return {};
+			}
+
+			std::string disk_path{};
+			const auto key = normalize_stem(image->name);
+			{
+				std::lock_guard _(image_cache_mutex);
+				const auto it = cached_disk_images.find(key);
+				if (it != cached_disk_images.end())
+				{
+					disk_path = it->second;
+				}
+			}
+
+			if (disk_path.empty() || !utils::io::read_file(disk_path, &data))
 			{
 				return {};
 			}
@@ -103,13 +226,14 @@ namespace images
 			return setup_texture_hook.invoke<bool>(image, a2, a3);
 		}
 
-	void override_texture(std::string name, std::string data)
-	{
-		overriden_textures.access([&](std::unordered_map<std::string, std::string>& textures)
+		void override_texture(std::string name, std::string data)
 		{
-			textures[std::move(name)] = std::move(data);
-		});
-	}
+			overriden_textures.access([&](std::unordered_map<std::string, std::string>& textures)
+			{
+				textures[std::move(name)] = std::move(data);
+			});
+			has_overriden_textures.store(true, std::memory_order_release);
+		}
 	}
 
 	class component final : public component_interface

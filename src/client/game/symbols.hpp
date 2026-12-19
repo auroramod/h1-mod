@@ -20,12 +20,28 @@ namespace game
 
 		WEAK symbol<void(const char* name, void* zone, void* memory, bool flag)> DB_LoadXFile{0x0, 0x14028D740};
 		WEAK symbol<unsigned int(unsigned char* pos, std::uint64_t size, int imageCopy)> DB_ReadXFile{0x0, 0x14028E050};
+		WEAK symbol<void()> DB_ReadXFileStage{0x0, 0x14028E120};
 		WEAK symbol<void()> DB_WaitXFileStage{0x0, 0x14028E4B0};
+		WEAK symbol<void()> DB_DirtyDiscError{0x0, 0x14028DBD0};
+		WEAK symbol<void(const char* name, void* zoneMem)> DB_FreeXZoneTempMemory{0x0, 0x1402B8320};
 		WEAK symbol<void()> DB_ParseImageFileHeaders{0x0, 0x1402C6060};
 		WEAK symbol<int(const void* src, void* dst, int srcLen, int dstLen)> DB_Block_DecompressZlib{0x0, 0x14028D2F0};
 		WEAK symbol<int(const void* src, void* dst, int srcLen, int dstLen)> DB_Block_DecompressLZ4{0x0, 0x14028D2D0};
 		WEAK symbol<void()> DB_LoadPackedLoadedSounds{0x0, 0x1402C6000};
 		WEAK symbol<void(int unused)> DB_ReadPackedLoadedSounds{0x0, 0x1402C6590};
+		WEAK symbol<void(std::uint64_t bytes)> LoadBar_ReadResident{0x0, 0x140063080};
+
+		WEAK symbol<void()> Sys_WaitDatabaseThread{0x0, 0x14042BC30};
+		WEAK symbol<void(void* dest)> Sys_TempPriorityAtLeastNormalBegin{0x0, 0x14042BAA0};
+		WEAK symbol<void*(std::size_t size)> Z_MallocInternal{0x0, 0x1404F6180};
+
+		WEAK symbol<int(const void* ct, void* pt, const void* skey)> rijndael_ecb_decrypt{0x0, 0x1406EC860};
+
+		WEAK symbol<void(std::uint64_t* bytecode, void* shader)> Load_CreateComputeShaderProgram{0x0, 0x1405E9750};
+		WEAK symbol<void(std::uint64_t* bytecode, void* shader)> Load_CreateDomainShaderProgram{0x0, 0x1405E9840};
+		WEAK symbol<void(std::uint64_t* bytecode, void* shader)> Load_CreateHullShaderProgram{0x0, 0x1405E9890};
+		WEAK symbol<void(std::uint64_t* bytecode, void* shader)> Load_CreatePixelShaderProgram{0x0, 0x1405E98E0};
+		WEAK symbol<void(std::uint64_t* bytecode, void* shader)> Load_CreateVertexShaderProgram{0x0, 0x1405E9960};
 
 		WEAK symbol<void(StreamFile* file, std::int16_t* name)> StreamFileOpen{0x0, 0x140506E70};
 		WEAK symbol<void(StreamFile* file)> StreamFileClose{0x0, 0x140506C40};

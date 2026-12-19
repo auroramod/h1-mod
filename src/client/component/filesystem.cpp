@@ -25,6 +25,7 @@ namespace filesystem
 		utils::hook::detour fs_startup_hook;
 
 		bool initialized = false;
+		std::atomic<std::uint64_t> fs_generation{1};
 
 		std::deque<std::filesystem::path>& get_search_paths_internal()
 		{
@@ -183,6 +184,7 @@ namespace filesystem
 			{
 				console::info("[FS] Registering path '%s'\n", path_.generic_string().data());
 				get_search_paths_internal().push_front(path_);
+				fs_generation.fetch_add(1, std::memory_order_release);
 			}
 		}
 	}
@@ -204,6 +206,7 @@ namespace filesystem
 				{
 					console::debug("[FS] Unregistering path '%s'\n", path_.generic_string().data());
 					i = search_paths.erase(i);
+					fs_generation.fetch_add(1, std::memory_order_release);
 				}
 				else
 				{
@@ -236,6 +239,11 @@ namespace filesystem
 		}
 
 		return paths;
+	}
+
+	std::uint64_t get_generation()
+	{
+		return fs_generation.load(std::memory_order_acquire);
 	}
 
 	class component final : public component_interface

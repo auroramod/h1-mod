@@ -43,6 +43,16 @@ launcher::mode detect_mode_from_arguments()
 	return launcher::mode::none;
 }
 
+struct cached_binary_meta_t
+{
+	std::uint32_t magic;
+	std::uint64_t source_size;
+	std::uint32_t write_time_low;
+	std::uint32_t write_time_high;
+};
+
+constexpr std::uint32_t cached_binary_meta_magic = 0x314D4248; // 'HBM1'
+
 void apply_aslr_patch(std::string* data)
 {
 	// mp binary (1.04), sp binary (1.15)
@@ -61,25 +71,97 @@ void apply_aslr_patch(std::string* data)
 	}
 }
 
-void get_aslr_patched_binary(std::string* binary, std::string* data)
+bool try_load_cached_binary(const std::string& source_binary, const std::string& patched_binary,
+                            const cached_binary_meta_t& expected_meta, std::string* data)
 {
+	const auto meta_path = patched_binary + ".meta";
+	std::string meta_bytes{};
+	if (!utils::io::read_file(meta_path, &meta_bytes) || meta_bytes.size() != sizeof(cached_binary_meta_t))
+	{
+		return false;
+	}
+
+	cached_binary_meta_t stored_meta{};
+	std::memcpy(&stored_meta, meta_bytes.data(), sizeof(stored_meta));
+	if (stored_meta.magic != expected_meta.magic ||
+		stored_meta.source_size != expected_meta.source_size ||
+		stored_meta.write_time_low != expected_meta.write_time_low ||
+		stored_meta.write_time_high != expected_meta.write_time_high)
+	{
+		return false;
+	}
+
+	WIN32_FILE_ATTRIBUTE_DATA cached_attr{};
+	if (!GetFileAttributesExA(patched_binary.data(), GetFileExInfoStandard, &cached_attr))
+	{
+		return false;
+	}
+
+	const auto cached_size = (static_cast<std::uint64_t>(cached_attr.nFileSizeHigh) << 32) | cached_attr.nFileSizeLow;
+	if (cached_size != expected_meta.source_size)
+	{
+		return false;
+	}
+
+#ifdef INJECT_HOST_AS_LIB
+	(void)source_binary;
+	(void)data;
+	return true;
+#else
+	(void)source_binary;
+	return utils::io::read_file(patched_binary, data) && data->size() == expected_meta.source_size;
+#endif
+}
+
+void load_aslr_patched_binary(std::string* binary, std::string* data)
+{
+	WIN32_FILE_ATTRIBUTE_DATA src_attr{};
+	if (!GetFileAttributesExA(binary->data(), GetFileExInfoStandard, &src_attr))
+	{
+		throw std::runtime_error(utils::string::va(
+			"Failed to read game binary (%s)!\nPlease copy the h1-mod.exe into your Call of Duty: Modern Warfare Remastered installation folder and run it from there.",
+			binary->data()));
+	}
+
+	const auto source_size = (static_cast<std::uint64_t>(src_attr.nFileSizeHigh) << 32) | src_attr.nFileSizeLow;
+	const cached_binary_meta_t expected_meta{
+		cached_binary_meta_magic,
+		source_size,
+		src_attr.ftLastWriteTime.dwLowDateTime,
+		src_attr.ftLastWriteTime.dwHighDateTime
+	};
+
 	const auto patched_binary = (utils::properties::get_appdata_path() / "bin" / *binary).generic_string();
+
+	if (try_load_cached_binary(*binary, patched_binary, expected_meta, data))
+	{
+		*binary = patched_binary;
+		return;
+	}
+
+	if (!utils::io::read_file(*binary, data))
+	{
+		throw std::runtime_error(utils::string::va(
+			"Failed to read game binary (%s)!\nPlease copy the h1-mod.exe into your Call of Duty: Modern Warfare Remastered installation folder and run it from there.",
+			binary->data()));
+	}
 
 	try
 	{
 		apply_aslr_patch(data);
 
-		std::string cached{};
-		if ((!utils::io::read_file(patched_binary, &cached) || cached != *data)
-			&& !utils::io::write_file(patched_binary, *data, false))
+		if (!utils::io::write_file(patched_binary, *data, false))
 		{
 			throw std::runtime_error("Could not write file");
 		}
+
+		const std::string meta_bytes(reinterpret_cast<const char*>(&expected_meta), sizeof(expected_meta));
+		utils::io::write_file(patched_binary + ".meta", meta_bytes, false);
 	}
 	catch (const std::exception& e)
 	{
 		throw std::runtime_error(
-			utils::string::va("Could not create aslr patched binary for %s! %s", 
+			utils::string::va("Could not create aslr patched binary for %s! %s",
 				binary->data(), e.what())
 		);
 	}
@@ -143,15 +225,8 @@ FARPROC load_binary(const launcher::mode mode, uint64_t* base_address)
 	}
 
 	std::string data;
-	if (!utils::io::read_file(binary, &data))
-	{
-		throw std::runtime_error(utils::string::va(
-			"Failed to read game binary (%s)!\nPlease copy the h1-mod.exe into your Call of Duty: Modern Warfare Remastered installation folder and run it from there.",
-			binary.data()));
-	}
+	load_aslr_patched_binary(&binary, &data);
 
-	get_aslr_patched_binary(&binary, &data);
- 
 #ifdef INJECT_HOST_AS_LIB
 	return loader.load_library(binary, base_address);
 #else

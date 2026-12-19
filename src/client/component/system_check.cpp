@@ -1,6 +1,7 @@
 #include <std_include.hpp>
 #include "loader/component_loader.hpp"
 #include "system_check.hpp"
+#include "optimization.hpp"
 
 #include "game/game.hpp"
 
@@ -106,7 +107,34 @@ namespace system_check
 
 			std::thread([]
 			{
-				if (!is_valid())
+				SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+
+				const auto start = std::chrono::steady_clock::now();
+				auto idle_since = start;
+				bool was_loading = false;
+				while (std::chrono::steady_clock::now() - start < std::chrono::seconds(60))
+				{
+					if (optimization::is_zone_loading())
+					{
+						was_loading = true;
+						idle_since = std::chrono::steady_clock::now();
+					}
+					else if (was_loading && std::chrono::steady_clock::now() - idle_since >= std::chrono::seconds(2))
+					{
+						break;
+					}
+					else if (!was_loading && std::chrono::steady_clock::now() - start >= std::chrono::seconds(5))
+					{
+						break;
+					}
+
+					Sleep(100);
+				}
+
+				const auto valid = is_valid();
+				SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+
+				if (!valid)
 				{
 					MSG_BOX_INFO("Your game files are outdated or unsupported.\n"
 						"Please get the latest officially supported Call of Duty: Modern Warfare Remastered files, or you will get random crashes and issues.");
