@@ -546,8 +546,8 @@ namespace weapon
 			const auto& ps = game::cgameGlob->predictedPlayerState;
 			if (!get_weapon_def(weapon)->knifeAlwaysAttached)
 			{
-				const auto state = ps.weaponState[hand].weaponState & ~0x800;
-				if (state < 10 || state > 16 || is_melee_weapon(weapon))
+				const auto anim = ps.weaponState[hand].weapAnim & ~0x800;
+				if (anim < 10 || anim > 16 || is_melee_weapon(weapon))
 				{
 					return nullptr;
 				}
