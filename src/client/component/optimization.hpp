@@ -125,6 +125,11 @@ namespace optimization
 		std::atomic<std::uint64_t> io_bytes{0};
 		std::atomic<std::int64_t> hash_ns{0};
 		std::atomic<std::int64_t> lz4_ns{0};
+		std::atomic<std::int64_t> zlib_ns{0};
+		std::atomic<std::int64_t> fallback_ns{0};
+		std::atomic<std::uint64_t> fallback_bytes{0};
+		std::atomic<std::int64_t> prefetch_wait_ns{0};
+		std::atomic<bool> prefetch_hit{false};
 		std::atomic<std::int64_t> shader_wait_ns{0};
 		std::atomic<std::uint32_t> shaders_compiled{0};
 		std::atomic<std::int64_t> pak_ns{0};
@@ -139,6 +144,11 @@ namespace optimization
 			io_bytes = 0;
 			hash_ns = 0;
 			lz4_ns = 0;
+			zlib_ns = 0;
+			fallback_ns = 0;
+			fallback_bytes = 0;
+			prefetch_wait_ns = 0;
+			prefetch_hit = false;
 			shader_wait_ns = 0;
 			shaders_compiled = 0;
 			pak_ns = 0;
@@ -186,58 +196,39 @@ namespace optimization
 
 	struct worker_pool_t
 	{
+		struct parallel_batch_t
+		{
+			std::atomic<std::size_t> next{0};
+			std::size_t remaining = 0;
+			std::size_t count = 0;
+			void (*invoke)(void*, std::size_t) = nullptr;
+			void* ctx = nullptr;
+			std::mutex done_mutex;
+			std::condition_variable done_cv;
+		};
+
 		std::mutex mutex;
 		std::condition_variable cv;
 		std::deque<std::function<void()>> tasks;
+		std::size_t worker_count = 0;
 		bool started = false;
+		int thread_priority = THREAD_PRIORITY_NORMAL;
+		std::size_t max_threads = 8;
 
 		void ensure_started();
 
 		void enqueue(std::function<void()> job);
 
+		void dispatch_parallel(std::size_t count, void* ctx, void (*invoke)(void*, std::size_t));
+
 		template <typename Fn>
 		void parallel_for(const std::size_t count, Fn&& fn)
 		{
-			if (count <= 1)
+			auto thunk = [](void* ctx, const std::size_t idx)
 			{
-				if (count == 1)
-				{
-					fn(0);
-				}
-				return;
-			}
-
-			ensure_started();
-
-			std::size_t remaining = count;
-			std::mutex done_mutex;
-			std::condition_variable done_cv;
-
-			{
-				std::lock_guard _(mutex);
-				for (std::size_t i = 1; i < count; ++i)
-				{
-					tasks.push_front([i, &fn, &remaining, &done_mutex, &done_cv]()
-					{
-						fn(i);
-						std::lock_guard _d(done_mutex);
-						if (--remaining == 0)
-						{
-							done_cv.notify_one();
-						}
-					});
-				}
-			}
-			cv.notify_all();
-
-			fn(0);
-			{
-				std::unique_lock lock(done_mutex);
-				if (--remaining > 0)
-				{
-					done_cv.wait(lock, [&remaining] { return remaining == 0; });
-				}
-			}
+				(*static_cast<std::remove_reference_t<Fn>*>(ctx))(idx);
+			};
+			dispatch_parallel(count, &fn, thunk);
 		}
 	};
 
@@ -281,7 +272,7 @@ namespace optimization
 		static constexpr std::size_t ring_mask = ring_size - 1;
 		static constexpr std::uint64_t min_zone_bytes = 2 * 1024 * 1024;
 		static constexpr std::size_t fallback_chunk = 1024 * 1024;
-		static constexpr std::size_t max_batch_blocks = 16;
+		static constexpr std::size_t max_batch_blocks = 32;
 		static constexpr std::size_t max_comp_block = 0x12800;
 		static constexpr std::size_t max_uncomp_block = 0x10000;
 		static constexpr std::size_t comp_stage_size = max_batch_blocks * max_comp_block;
@@ -356,6 +347,7 @@ namespace optimization
 		std::condition_variable cv;
 		std::atomic<int> in_flight{0};
 		std::atomic<std::uint32_t> compiled_count{0};
+		char arena_zone[256]{};
 
 		static void compile_sync(const game::XAssetType type, const void* bytecode,
 		                         const std::uint32_t size, void** out_prog);
@@ -363,6 +355,8 @@ namespace optimization
 		void flush_pending_sync();
 
 		void flush_staged_batch();
+
+		void flush();
 
 		bool defer(const game::XAssetType type, std::uint64_t* bytecode_ptr, void* shader, const bool check_renderer);
 
@@ -414,6 +408,38 @@ namespace optimization
 		void cancel_and_wait_zones(const unsigned short* unload_zones, const unsigned int unload_count);
 
 		bool has_pending() const;
+	};
+
+	struct prefetched_file_t
+	{
+		std::string name;
+		std::vector<std::uint8_t> data;
+		std::atomic<bool> ready{false};
+		std::atomic<bool> failed{false};
+	};
+
+	struct zone_prefetch_t
+	{
+		std::mutex mutex;
+		std::condition_variable cv;
+		std::unordered_map<std::string, std::shared_ptr<prefetched_file_t>> cache;
+		std::unordered_set<std::string> skipped;
+		std::deque<std::pair<std::string, std::string>> queue;
+		std::size_t cached_bytes = 0;
+		std::size_t max_cache_bytes = 128 * 1024 * 1024;
+		std::size_t max_file_bytes = 16 * 1024 * 1024;
+		std::size_t max_concurrent_reads = 1;
+		bool started = false;
+
+		std::shared_ptr<prefetched_file_t> active_file;
+		db_file_t* active_db_file = nullptr;
+
+		void ensure_started();
+		void worker_loop();
+		void enqueue_batch(int count);
+		void bind_active(db_file_t* file);
+		void release_active();
+		void clear();
 	};
 
 	void begin_zone_load(const char* zone_name);

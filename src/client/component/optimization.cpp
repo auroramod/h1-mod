@@ -3,11 +3,13 @@
 #include "optimization.hpp"
 
 #include "console.hpp"
+#include "fastfiles.hpp"
 
 #include "game/dvars.hpp"
 #include "game/game.hpp"
 
 #include <utils/hook.hpp>
+#include <utils/properties.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -21,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 #include <wmmintrin.h>
+#include <zlib.h>
 
 #pragma comment(lib, "bcrypt.lib")
 
@@ -39,10 +42,14 @@ namespace optimization
 		constexpr std::uint64_t xfile_header_size = 0x48;
 
 		constexpr std::uint64_t retail_read_stage = 0x40000;
-		constexpr std::uint64_t large_read_stage = 4 * 1024 * 1024;
+		constexpr std::uint64_t max_read_stage = 16 * 1024 * 1024;
 		constexpr std::uint64_t sound_read_window = 16 * 1024 * 1024;
 		constexpr std::uint64_t async_sound_window = 4 * 1024 * 1024;
 		constexpr std::uint64_t sound_read_max_gap = 2 * 1024 * 1024;
+
+		constexpr std::uintptr_t addr_db_block_decompress_zlib = 0x14028D2F0;
+		constexpr std::uintptr_t addr_zone_load_list = 0x145122460;
+		constexpr std::size_t zone_load_entry_size = 0x48;
 
 		constexpr std::uintptr_t addr_g_dbReadXFilePtr = 0x14338E000;
 		constexpr std::uintptr_t addr_g_dbReadEndOffset = 0x14338E008;
@@ -96,16 +103,22 @@ namespace optimization
 		utils::hook::detour pmem_decommit_memory_hook;
 		utils::hook::detour sys_temp_priority_begin_hook;
 		utils::hook::detour sd_start_alias_hook;
+		utils::hook::detour db_post_load_x_zone_hook;
 
 		game::dvar_t* db_verify_zone_hashes = nullptr;
 		game::dvar_t* db_coalesce_sound_reads = nullptr;
 		game::dvar_t* db_prefault_zone_memory = nullptr;
 		game::dvar_t* db_throttle_streaming_on_load = nullptr;
 		game::dvar_t* db_large_read_buffers = nullptr;
+		game::dvar_t* db_read_stage_mb = nullptr;
+		game::dvar_t* db_prefetch_zones = nullptr;
+		game::dvar_t* db_prefetch_max_mb = nullptr;
+		game::dvar_t* db_prefetch_concurrent = nullptr;
 		game::dvar_t* db_parallel_zone_load = nullptr;
 		game::dvar_t* db_async_sound_reads = nullptr;
 		game::dvar_t* db_parallel_shaders = nullptr;
 		game::dvar_t* db_fast_pak_headers = nullptr;
+		game::dvar_t* db_pak_header_cache = nullptr;
 		game::dvar_t* db_profile_loads = nullptr;
 
 		char current_zone[256]{};
@@ -121,8 +134,17 @@ namespace optimization
 		std::mutex& zone_load_mutex = *new std::mutex();
 		std::condition_variable& zone_load_cv = *new std::condition_variable();
 		worker_pool_t& worker_pool = *new worker_pool_t();
+		worker_pool_t& shader_pool = *new worker_pool_t();
 
 		std::uint8_t* large_read_buf = nullptr;
+		std::uint64_t active_read_stage = 2 * 1024 * 1024;
+		zone_prefetch_t& zone_prefetch = *new zone_prefetch_t();
+
+		inline std::uint64_t compute_read_stage()
+		{
+			const int mb = db_read_stage_mb ? std::clamp(db_read_stage_mb->current.integer, 1, 16) : 2;
+			return static_cast<std::uint64_t>(mb) * 1024 * 1024;
+		}
 
 		inline bool is_loader_or_pipeline_thread()
 		{
@@ -230,16 +252,17 @@ namespace optimization
 		{
 			return large_read_buf != nullptr &&
 				ptr >= large_read_buf &&
-				ptr < large_read_buf + 2 * large_read_stage;
+				ptr < large_read_buf + 2 * max_read_stage;
 		}
 
 		void db_read_x_file_stage_stub()
 		{
 			auto* g_load = reinterpret_cast<db_load_data_t*>(addr_g_load);
+			auto* file = g_load->file;
 			const bool use_large = is_enabled(db_large_read_buffers) &&
 				large_read_buf != nullptr &&
-				g_load->file != nullptr &&
-				g_load->file->dcache_file == 0;
+				file != nullptr &&
+				file->dcache_file == 0;
 
 			if (!use_large)
 			{
@@ -254,9 +277,27 @@ namespace optimization
 				g_load->file_buffer = large_read_buf;
 			}
 
-			const auto stage_cap = is_large_read_buf_ptr(g_load->file_buffer) ? large_read_stage : retail_read_stage;
+			const auto stage_cap = is_large_read_buf_ptr(g_load->file_buffer) ? active_read_stage : retail_read_stage;
 			const auto read_size = static_cast<std::uint32_t>(std::min<std::uint64_t>(g_load->read_size, stage_cap));
-			auto* file = g_load->file;
+
+			if (zone_prefetch.active_file && zone_prefetch.active_db_file == file && file->dcache_file == 0)
+			{
+				const auto& buf = zone_prefetch.active_file->data;
+				g_load->read_error = 0;
+				if (g_load->offset >= buf.size())
+				{
+					g_load->completed_size = 0;
+					*reinterpret_cast<volatile int*>(addr_g_loadOutstandingRead) = 2;
+					return;
+				}
+
+				const auto avail = buf.size() - static_cast<std::size_t>(g_load->offset);
+				const auto copy_size = static_cast<std::uint32_t>(std::min<std::uint64_t>(avail, read_size));
+				std::memcpy(g_load->file_buffer, buf.data() + g_load->offset, copy_size);
+				g_load->completed_size = copy_size;
+				*reinterpret_cast<volatile int*>(addr_g_loadOutstandingRead) = 2;
+				return;
+			}
 
 			if (!file->handle && !file->dcache_file)
 			{
@@ -335,10 +376,10 @@ namespace optimization
 			g_load->offset += stage_read_size;
 			g_load->stream.next_in = buf;
 			g_load->start_in = buf;
-			g_load->read_size = (stage_read_size == large_read_stage) ? (g_load->read_size - large_read_stage) : 0;
+			g_load->read_size = (stage_read_size == active_read_stage) ? (g_load->read_size - active_read_stage) : 0;
 			g_load->completed_size = stage_read_size;
 			g_load->stream.avail_in = static_cast<std::uint32_t>(stage_read_size);
-			g_load->file_buffer = (buf == large_read_buf) ? (large_read_buf + large_read_stage) : large_read_buf;
+			g_load->file_buffer = (buf == large_read_buf) ? (large_read_buf + active_read_stage) : large_read_buf;
 
 			if (g_load->reading_resident != 0)
 			{
@@ -354,6 +395,303 @@ namespace optimization
 
 		aes_ni_ctx_t aes_ctx;
 
+		bool decompress_zlib_block_tls(const void* src, void* dst, const int comp_size, const int uncomp_size)
+		{
+			struct tls_zlib_t
+			{
+				z_stream strm{};
+				bool initialized = false;
+
+				~tls_zlib_t()
+				{
+					if (initialized)
+					{
+						inflateEnd(&tls_strm());
+					}
+				}
+
+				z_stream& tls_strm() { return strm; }
+			};
+
+			thread_local tls_zlib_t tls;
+			if (!tls.initialized)
+			{
+				if (inflateInit(&tls.strm) != Z_OK)
+				{
+					return false;
+				}
+				tls.initialized = true;
+			}
+			else if (inflateReset(&tls.strm) != Z_OK)
+			{
+				return false;
+			}
+
+			tls.strm.next_in = static_cast<Bytef*>(const_cast<void*>(src));
+			tls.strm.avail_in = static_cast<uInt>(comp_size);
+			tls.strm.next_out = static_cast<Bytef*>(dst);
+			tls.strm.avail_out = static_cast<uInt>(uncomp_size);
+
+			return inflate(&tls.strm, Z_FINISH) == Z_STREAM_END;
+		}
+
+		struct pak_cache_entry_t
+		{
+			std::uint64_t file_size = 0;
+			std::uint64_t write_time = 0;
+			std::uint32_t entry_count = 0;
+			std::vector<std::uint8_t> data;
+		};
+
+		struct pak_header_cache_t
+		{
+			static constexpr std::uint32_t magic = 0x314B5048; // HPK1
+			std::mutex mutex;
+			std::unordered_map<std::string, pak_cache_entry_t> entries;
+			bool loaded = false;
+			bool dirty = false;
+
+			static std::filesystem::path cache_path()
+			{
+				return utils::properties::get_appdata_path() / "pak_headers.bin";
+			}
+
+			void ensure_loaded_locked()
+			{
+				if (loaded)
+				{
+					return;
+				}
+				loaded = true;
+
+				const auto path = cache_path();
+				HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+					FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+				if (h == INVALID_HANDLE_VALUE)
+				{
+					return;
+				}
+
+				LARGE_INTEGER li{};
+				if (!GetFileSizeEx(h, &li) || li.QuadPart < 8 || li.QuadPart > 64 * 1024 * 1024)
+				{
+					CloseHandle(h);
+					return;
+				}
+
+				std::vector<std::uint8_t> buf(static_cast<std::size_t>(li.QuadPart));
+				DWORD bytes_read = 0;
+				const bool ok = ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &bytes_read, nullptr) &&
+					bytes_read == buf.size();
+				CloseHandle(h);
+				if (!ok)
+				{
+					return;
+				}
+
+				std::size_t pos = 0;
+				auto read_val = [&](auto& out) -> bool
+				{
+					if (pos + sizeof(out) > buf.size())
+					{
+						return false;
+					}
+					std::memcpy(&out, buf.data() + pos, sizeof(out));
+					pos += sizeof(out);
+					return true;
+				};
+
+				std::uint32_t file_magic = 0;
+				std::uint32_t count = 0;
+				if (!read_val(file_magic) || file_magic != magic || !read_val(count) || count > 512)
+				{
+					return;
+				}
+
+				for (std::uint32_t i = 0; i < count; ++i)
+				{
+					std::uint16_t name_len = 0;
+					if (!read_val(name_len) || name_len == 0 || name_len > 255 || pos + name_len > buf.size())
+					{
+						entries.clear();
+						return;
+					}
+					std::string name(reinterpret_cast<const char*>(buf.data() + pos), name_len);
+					pos += name_len;
+
+					pak_cache_entry_t e{};
+					if (!read_val(e.file_size) || !read_val(e.write_time) || !read_val(e.entry_count))
+					{
+						entries.clear();
+						return;
+					}
+
+					const std::size_t data_bytes = static_cast<std::size_t>(e.entry_count) * 16;
+					if (data_bytes > 16 * 1024 * 1024 || pos + data_bytes > buf.size())
+					{
+						entries.clear();
+						return;
+					}
+
+					e.data.resize(data_bytes);
+					if (data_bytes > 0)
+					{
+						std::memcpy(e.data.data(), buf.data() + pos, data_bytes);
+						pos += data_bytes;
+					}
+					entries.emplace(std::move(name), std::move(e));
+				}
+			}
+
+			bool get_stamp(const db_file_t& file, std::uint64_t& out_size, std::uint64_t& out_time)
+			{
+				if (file.dcache_file != 0 || file.handle == nullptr)
+				{
+					return false;
+				}
+				const auto* disk = reinterpret_cast<const disk_file_layout_t*>(file.handle);
+				if (disk->handle == nullptr || disk->handle == INVALID_HANDLE_VALUE)
+				{
+					return false;
+				}
+				BY_HANDLE_FILE_INFORMATION info{};
+				if (!GetFileInformationByHandle(disk->handle, &info))
+				{
+					return false;
+				}
+				out_size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+				out_time = (static_cast<std::uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+					info.ftLastWriteTime.dwLowDateTime;
+				return out_size >= 316;
+			}
+
+			bool lookup(const db_file_t& file, std::uint32_t& out_count, void*& out_entries)
+			{
+				std::uint64_t size = 0;
+				std::uint64_t mtime = 0;
+				if (!get_stamp(file, size, mtime))
+				{
+					return false;
+				}
+
+				std::lock_guard _(mutex);
+				ensure_loaded_locked();
+
+				const auto it = entries.find(file.name);
+				if (it == entries.end())
+				{
+					return false;
+				}
+				const auto& e = it->second;
+				if (e.file_size != size || e.write_time != mtime ||
+					e.data.size() != static_cast<std::size_t>(e.entry_count) * 16)
+				{
+					return false;
+				}
+
+				out_count = e.entry_count;
+				auto* dst = game::mp::Z_MallocInternal(e.data.size());
+				if (dst && !e.data.empty())
+				{
+					std::memcpy(dst, e.data.data(), e.data.size());
+				}
+				out_entries = dst;
+				return true;
+			}
+
+			void store(const db_file_t& file, const std::uint32_t count, const std::uint8_t* data)
+			{
+				std::uint64_t size = 0;
+				std::uint64_t mtime = 0;
+				if (!get_stamp(file, size, mtime))
+				{
+					return;
+				}
+
+				const std::size_t data_bytes = static_cast<std::size_t>(count) * 16;
+				if (data_bytes > 16 * 1024 * 1024)
+				{
+					return;
+				}
+
+				std::lock_guard _(mutex);
+				ensure_loaded_locked();
+
+				pak_cache_entry_t e{};
+				e.file_size = size;
+				e.write_time = mtime;
+				e.entry_count = count;
+				if (data_bytes > 0 && data)
+				{
+					e.data.assign(data, data + data_bytes);
+				}
+				entries[file.name] = std::move(e);
+				dirty = true;
+			}
+
+			void flush()
+			{
+				std::lock_guard _(mutex);
+				if (!dirty)
+				{
+					return;
+				}
+				dirty = false;
+
+				const auto path = cache_path();
+				std::error_code ec{};
+				std::filesystem::create_directories(path.parent_path(), ec);
+
+				std::vector<std::uint8_t> buf;
+				buf.reserve(64 * 1024);
+				auto write_bytes = [&](const void* src, const std::size_t len)
+				{
+					const auto* p = static_cast<const std::uint8_t*>(src);
+					buf.insert(buf.end(), p, p + len);
+				};
+
+				const std::uint32_t hdr_magic = magic;
+				const std::uint32_t count = static_cast<std::uint32_t>(entries.size());
+				write_bytes(&hdr_magic, sizeof(hdr_magic));
+				write_bytes(&count, sizeof(count));
+
+				for (const auto& [name, e] : entries)
+				{
+					const auto name_len = static_cast<std::uint16_t>(std::min<std::size_t>(name.size(), 255));
+					write_bytes(&name_len, sizeof(name_len));
+					write_bytes(name.data(), name_len);
+					write_bytes(&e.file_size, sizeof(e.file_size));
+					write_bytes(&e.write_time, sizeof(e.write_time));
+					write_bytes(&e.entry_count, sizeof(e.entry_count));
+					if (!e.data.empty())
+					{
+						write_bytes(e.data.data(), e.data.size());
+					}
+				}
+
+				const auto tmp = path.wstring() + L".tmp";
+				HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+				if (h == INVALID_HANDLE_VALUE)
+				{
+					return;
+				}
+				DWORD written = 0;
+				const bool ok = WriteFile(h, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr) &&
+					written == buf.size();
+				CloseHandle(h);
+				if (ok)
+				{
+					MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+				}
+				else
+				{
+					DeleteFileW(tmp.c_str());
+				}
+			}
+		};
+
+		pak_header_cache_t& pak_header_cache = *new pak_header_cache_t();
+
 		void db_parse_image_file_headers_stub()
 		{
 			if (!is_enabled(db_fast_pak_headers))
@@ -366,22 +704,33 @@ namespace optimization
 
 			int pending_indices[97]{};
 			int pending_count = 0;
+			const bool use_cache = is_enabled(db_pak_header_cache);
+			const auto prof = is_enabled(db_profile_loads);
+			const auto t0 = prof ? load_clock::now() : load_clock::time_point{};
+
 			for (int i = 0; i < 97; ++i)
 			{
 				if (slots[i].file.handle != nullptr && slots[i].entry_count == 0)
 				{
+					if (use_cache && pak_header_cache.lookup(slots[i].file, slots[i].entry_count, slots[i].entries))
+					{
+						continue;
+					}
 					pending_indices[pending_count++] = i;
 				}
 			}
 
 			if (pending_count == 0)
 			{
+				if (prof)
+				{
+					profile.pak_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+				}
 				return;
 			}
 
 			aes_ctx.init();
 
-			const auto prof = is_enabled(db_profile_loads);
 			const auto db_fs = *game::db_fs;
 			const auto magic_signed = *reinterpret_cast<const std::uint64_t*>(addr_fastfile_magic_signed);
 			const auto magic_unsigned = *reinterpret_cast<const std::uint64_t*>(addr_fastfile_magic_unsigned);
@@ -398,8 +747,6 @@ namespace optimization
 				game::mp::DB_ParseImageFileHeaders();
 				return;
 			}
-
-			const auto t0 = prof ? load_clock::now() : load_clock::time_point{};
 
 			for (int k = 0; k < pending_count; ++k)
 			{
@@ -439,6 +786,10 @@ namespace optimization
 				if (count == 0)
 				{
 					slot.entries = game::mp::Z_MallocInternal(0);
+					if (use_cache)
+					{
+						pak_header_cache.store(slot.file, 0, nullptr);
+					}
 					continue;
 				}
 
@@ -504,11 +855,21 @@ namespace optimization
 						aes_ctx.decrypt_block(tmp, entries + off);
 					}
 				}
+
+				if (use_cache)
+				{
+					pak_header_cache.store(slot.file, count, entries);
+				}
 			}
 
 			if (bulk_buf)
 			{
 				VirtualFree(bulk_buf, 0, MEM_RELEASE);
+			}
+
+			if (use_cache)
+			{
+				pak_header_cache.flush();
 			}
 
 			if (prof)
@@ -589,8 +950,17 @@ namespace optimization
 
 		void db_free_x_zone_temp_memory_stub(const char* name, void* zone_mem)
 		{
-			shader_sys.wait_all();
+			shader_sys.flush();
 			game::mp::DB_FreeXZoneTempMemory(name, zone_mem);
+		}
+
+		void db_post_load_x_zone_stub(const int transient_only_load)
+		{
+			if (!transient_only_load)
+			{
+				shader_sys.wait_all();
+			}
+			db_post_load_x_zone_hook.invoke<void>(transient_only_load);
 		}
 
 		sound_window_t build_sound_window(game::PackedLoadedSound* const* sounds, const int count,
@@ -836,13 +1206,21 @@ namespace optimization
 			zone_prefault.body_left = 0;
 			zone_prefault.loader_id = prefault ? GetCurrentThreadId() : 0;
 			in_db_load_x_file.store(true, std::memory_order_release);
-			shader_sys.compiled_count.store(0, std::memory_order_relaxed);
+			if (std::strncmp(current_zone, "techsets_", 9) == 0)
+			{
+				shader_sys.wait_all();
+				shader_sys.compiled_count.store(0, std::memory_order_relaxed);
+				strncpy_s(shader_sys.arena_zone, current_zone, _TRUNCATE);
+			}
 			reset_xblock_state();
+			active_read_stage = compute_read_stage();
+			zone_prefetch.bind_active(static_cast<db_file_t*>(zone));
 
 			game::mp::DB_LoadXFile(name, zone, memory, flag);
 
-			shader_sys.wait_all();
+			shader_sys.flush();
 			zone_pipeline.stop();
+			zone_prefetch.release_active();
 			reset_xblock_state();
 			in_db_load_x_file.store(false, std::memory_order_release);
 			zone_prefault.armed = false;
@@ -926,6 +1304,308 @@ namespace optimization
 					std::strstr(name, "_tr") == nullptr &&
 					std::strstr(name, "_load") == nullptr);
 		}
+
+		void db_begin_zone_batch_stub(const int count)
+		{
+			utils::hook::invoke<void>(0x1402C5BB0);
+			if (is_enabled(db_prefetch_zones) && count > 1)
+			{
+				zone_prefetch.enqueue_batch(count);
+			}
+		}
+
+		void* db_begin_zone_batch_asm()
+		{
+			return utils::hook::assemble([](utils::hook::assembler& a)
+			{
+				a.pushad64();
+				a.mov(ecx, esi);
+				a.call_aligned(db_begin_zone_batch_stub);
+				a.popad64();
+				a.ret();
+			});
+		}
+
+		int db_refresh_transient_batch_stub()
+		{
+			const auto count = utils::hook::invoke<int>(0x1402BE6F0);
+			if (is_enabled(db_prefetch_zones) && count > 1)
+			{
+				zone_prefetch.enqueue_batch(count);
+			}
+			return count;
+		}
+	}
+
+	void zone_prefetch_t::ensure_started()
+	{
+		if (started)
+		{
+			return;
+		}
+		started = true;
+		std::thread([this]() { worker_loop(); }).detach();
+	}
+
+	void zone_prefetch_t::worker_loop()
+	{
+		struct inflight_t
+		{
+			HANDLE handle = INVALID_HANDLE_VALUE;
+			HANDLE event = nullptr;
+			OVERLAPPED ov{};
+			std::shared_ptr<prefetched_file_t> entry;
+			std::size_t expected_size = 0;
+		};
+
+		std::vector<inflight_t> inflight;
+		inflight.reserve(max_concurrent_reads);
+
+		auto complete_one = [&](inflight_t& req, const bool wait_io)
+		{
+			DWORD transferred = 0;
+			const bool ok = wait_io &&
+				GetOverlappedResult(req.handle, &req.ov, &transferred, TRUE) &&
+				transferred == req.expected_size;
+			CloseHandle(req.handle);
+			CloseHandle(req.event);
+
+			if (ok)
+			{
+				req.entry->ready.store(true, std::memory_order_release);
+			}
+			else
+			{
+				req.entry->data.clear();
+				req.entry->data.shrink_to_fit();
+				req.entry->failed.store(true, std::memory_order_release);
+				std::lock_guard _(mutex);
+				if (cached_bytes >= req.expected_size)
+				{
+					cached_bytes -= req.expected_size;
+				}
+			}
+			cv.notify_all();
+		};
+
+		while (true)
+		{
+			std::pair<std::string, std::string> item;
+			{
+				std::unique_lock lock(mutex);
+				if (queue.empty() && inflight.empty())
+				{
+					skipped.clear();
+				}
+				while (queue.empty() && inflight.empty())
+				{
+					cv.wait(lock, [this] { return !queue.empty(); });
+				}
+
+				const auto limit = std::max<std::size_t>(1, max_concurrent_reads);
+				if (inflight.size() >= limit || (queue.empty() && !inflight.empty()))
+				{
+					lock.unlock();
+					std::vector<HANDLE> wait_handles;
+					wait_handles.reserve(inflight.size());
+					for (const auto& req : inflight)
+					{
+						wait_handles.push_back(req.event);
+					}
+					const DWORD res = WaitForMultipleObjects(
+						static_cast<DWORD>(wait_handles.size()), wait_handles.data(), FALSE, INFINITE);
+					const auto idx = (res >= WAIT_OBJECT_0 && res < WAIT_OBJECT_0 + inflight.size())
+						? static_cast<std::size_t>(res - WAIT_OBJECT_0)
+						: 0;
+					auto req = std::move(inflight[idx]);
+					inflight.erase(inflight.begin() + static_cast<std::ptrdiff_t>(idx));
+					complete_one(req, true);
+					continue;
+				}
+
+				item = std::move(queue.front());
+				queue.pop_front();
+				if (skipped.contains(item.first))
+				{
+					skipped.erase(item.first);
+					continue;
+				}
+			}
+
+			HANDLE h = CreateFileA(item.second.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+				FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+			if (h == INVALID_HANDLE_VALUE)
+			{
+				continue;
+			}
+
+			LARGE_INTEGER li{};
+			if (!GetFileSizeEx(h, &li) || li.QuadPart <= 0 ||
+				static_cast<std::uint64_t>(li.QuadPart) > max_file_bytes)
+			{
+				CloseHandle(h);
+				continue;
+			}
+
+			const auto size = static_cast<std::size_t>(li.QuadPart);
+			std::shared_ptr<prefetched_file_t> entry;
+			{
+				std::lock_guard _(mutex);
+				if (cache.contains(item.first) || cached_bytes + size > max_cache_bytes)
+				{
+					CloseHandle(h);
+					continue;
+				}
+				entry = std::make_shared<prefetched_file_t>();
+				entry->name = item.first;
+				entry->data.resize(size);
+				cached_bytes += size;
+				cache.emplace(item.first, entry);
+			}
+
+			HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+			if (!ev)
+			{
+				CloseHandle(h);
+				std::lock_guard _(mutex);
+				cache.erase(item.first);
+				cached_bytes -= size;
+				continue;
+			}
+
+			inflight_t req{};
+			req.handle = h;
+			req.event = ev;
+			req.entry = entry;
+			req.expected_size = size;
+			req.ov.hEvent = ev;
+
+			const BOOL issued = ReadFile(h, entry->data.data(), static_cast<DWORD>(size), nullptr, &req.ov);
+			const DWORD err = issued ? ERROR_SUCCESS : GetLastError();
+			if (issued || err == ERROR_IO_PENDING)
+			{
+				inflight.push_back(std::move(req));
+			}
+			else
+			{
+				complete_one(req, false);
+			}
+		}
+	}
+
+	void zone_prefetch_t::enqueue_batch(const int count)
+	{
+		if (count <= 1)
+		{
+			return;
+		}
+
+		const int max_mb = db_prefetch_max_mb ? std::clamp(db_prefetch_max_mb->current.integer, 1, 64) : 16;
+		const int conc = db_prefetch_concurrent ? std::clamp(db_prefetch_concurrent->current.integer, 1, 8) : 1;
+		max_file_bytes = static_cast<std::size_t>(max_mb) * 1024 * 1024;
+		max_concurrent_reads = static_cast<std::size_t>(conc);
+
+		const auto* list = reinterpret_cast<const std::uint8_t*>(addr_zone_load_list);
+		std::vector<std::pair<std::string, std::string>> resolved;
+		resolved.reserve(static_cast<std::size_t>(count - 1));
+
+		for (int i = 1; i < count; ++i)
+		{
+			const char* name = reinterpret_cast<const char*>(list + i * zone_load_entry_size);
+			if (!name[0] || std::strcmp(name, "ffotd_mp") == 0 ||
+				std::strncmp(name, "cache_", 6) == 0 || std::strncmp(name, "eng_cache_", 10) == 0)
+			{
+				continue;
+			}
+
+			std::string path;
+			if (fastfiles::resolve_fastfile_path(std::string(name) + ".ff", true, &path))
+			{
+				resolved.emplace_back(name, std::move(path));
+			}
+		}
+
+		if (resolved.empty())
+		{
+			return;
+		}
+
+		{
+			std::lock_guard _(mutex);
+			ensure_started();
+			for (auto& pair : resolved)
+			{
+				skipped.erase(pair.first);
+				if (!cache.contains(pair.first))
+				{
+					queue.push_back(std::move(pair));
+				}
+			}
+		}
+		cv.notify_one();
+	}
+
+	void zone_prefetch_t::bind_active(db_file_t* file)
+	{
+		active_file.reset();
+		active_db_file = nullptr;
+
+		if (!file || !file->name[0] || file->dcache_file != 0 || file->memory_buffer != nullptr)
+		{
+			return;
+		}
+
+		std::shared_ptr<prefetched_file_t> entry;
+		const bool prof = is_enabled(db_profile_loads);
+		const auto t0 = prof ? load_clock::now() : load_clock::time_point{};
+		{
+			std::unique_lock lock(mutex);
+			const auto it = cache.find(file->name);
+			if (it == cache.end())
+			{
+				if (!queue.empty())
+				{
+					skipped.insert(file->name);
+				}
+				return;
+			}
+			entry = it->second;
+			cv.wait(lock, [&] {
+				return entry->ready.load(std::memory_order_acquire) ||
+					entry->failed.load(std::memory_order_acquire);
+			});
+			cache.erase(it);
+			if (cached_bytes >= entry->data.size())
+			{
+				cached_bytes -= entry->data.size();
+			}
+		}
+
+		if (entry->ready.load(std::memory_order_acquire) && !entry->data.empty())
+		{
+			if (prof)
+			{
+				profile.prefetch_hit.store(true, std::memory_order_relaxed);
+				profile.prefetch_wait_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+			}
+			active_file = std::move(entry);
+			active_db_file = file;
+		}
+	}
+
+	void zone_prefetch_t::release_active()
+	{
+		active_file.reset();
+		active_db_file = nullptr;
+	}
+
+	void zone_prefetch_t::clear()
+	{
+		std::lock_guard _(mutex);
+		queue.clear();
+		cache.clear();
+		skipped.clear();
+		cached_bytes = 0;
 	}
 
 	void worker_pool_t::ensure_started()
@@ -937,11 +1617,18 @@ namespace optimization
 		}
 
 		const auto hw = std::thread::hardware_concurrency();
-		const auto count = std::clamp<std::size_t>(hw > 1 ? hw - 1 : 2, 2, 8);
+		const auto base = hw > 1 ? hw - 1 : 2;
+		const auto count = std::clamp<std::size_t>(base, 2, max_threads);
+		worker_count = count;
+		const int prio = thread_priority;
 		for (std::size_t i = 0; i < count; ++i)
 		{
-			std::thread([this]()
+			std::thread([this, prio]()
 			{
+				if (prio != THREAD_PRIORITY_NORMAL)
+				{
+					SetThreadPriority(GetCurrentThread(), prio);
+				}
 				while (true)
 				{
 					std::function<void()> job;
@@ -966,6 +1653,71 @@ namespace optimization
 			tasks.push_back(std::move(job));
 		}
 		cv.notify_one();
+	}
+
+	void worker_pool_t::dispatch_parallel(const std::size_t count, void* ctx, void (*invoke)(void*, std::size_t))
+	{
+		if (count <= 1)
+		{
+			if (count == 1)
+			{
+				invoke(ctx, 0);
+			}
+			return;
+		}
+
+		ensure_started();
+
+		const std::size_t num_helpers = std::min(worker_count, count - 1);
+		parallel_batch_t batch{};
+		batch.count = count;
+		batch.invoke = invoke;
+		batch.ctx = ctx;
+		batch.remaining = num_helpers + 1;
+
+		auto run_worker = [&batch]()
+		{
+			while (true)
+			{
+				const auto idx = batch.next.fetch_add(1, std::memory_order_relaxed);
+				if (idx >= batch.count)
+				{
+					break;
+				}
+				batch.invoke(batch.ctx, idx);
+			}
+
+			std::lock_guard lock(batch.done_mutex);
+			if (--batch.remaining == 0)
+			{
+				batch.done_cv.notify_one();
+			}
+		};
+
+		{
+			std::lock_guard _(mutex);
+			for (std::size_t w = 0; w < num_helpers; ++w)
+			{
+				tasks.push_front(run_worker);
+			}
+		}
+		cv.notify_all();
+
+		while (true)
+		{
+			const auto idx = batch.next.fetch_add(1, std::memory_order_relaxed);
+			if (idx >= batch.count)
+			{
+				break;
+			}
+			batch.invoke(batch.ctx, idx);
+		}
+
+		std::unique_lock lock(batch.done_mutex);
+		if (--batch.remaining > 0)
+		{
+			batch.done_cv.wait(lock, [&batch] { return batch.remaining == 0; });
+		}
 	}
 
 	void aes_ni_ctx_t::init()
@@ -1165,6 +1917,76 @@ namespace optimization
 
 			while (auth->auth_stream.avail_in == 0)
 			{
+				// Fast path: verify a batch of full 16 KB chunks in parallel directly inside the raw read stage
+				if (auth->accum == 0 && auth->hash_table_index != 0 && auth->block_hash_index >= 1)
+				{
+					if (g_load->stream.avail_in >= 0x4000)
+					{
+						const std::size_t chunks_in_stage = g_load->stream.avail_in / 0x4000;
+						const std::size_t chunks_in_table = 513 - auth->block_hash_index;
+						const std::size_t batch_chunks = std::min(chunks_in_stage, chunks_in_table);
+
+						if (!is_enabled(db_verify_zone_hashes) || batch_chunks >= 4)
+						{
+							const auto* base = g_load->stream.next_in;
+							const std::uint32_t start_idx = auth->block_hash_index - 1;
+							const bool verify = is_enabled(db_verify_zone_hashes);
+
+							if (verify)
+							{
+								const auto prof = is_enabled(db_profile_loads);
+								const auto t0 = prof ? load_clock::now() : load_clock::time_point{};
+								std::atomic<bool> failed{false};
+
+								worker_pool.parallel_for(batch_chunks, [&](const std::size_t i)
+								{
+									const auto* expected = auth->block_table + 32 * (start_idx + i);
+									const auto* chunk = base + i * 0x4000;
+									std::uint8_t digest[32]{};
+									if (!compute_sha256_cng(chunk, 0x4000, digest))
+									{
+										alignas(16) std::uint8_t state[0x100]{};
+										game::mp::sha256_init(state);
+										game::mp::sha256_process(state, chunk, 0x4000);
+										game::mp::sha256_done(state, digest);
+									}
+									if (std::memcmp(expected, digest, sizeof(digest)) != 0)
+									{
+										failed.store(true, std::memory_order_relaxed);
+									}
+								});
+
+								if (prof)
+								{
+									profile.hash_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+								}
+
+								if (failed.load(std::memory_order_relaxed))
+								{
+									return false;
+								}
+							}
+
+							const auto verified_bytes = static_cast<std::uint32_t>(batch_chunks * 0x4000);
+							g_load->stream.next_in += verified_bytes;
+							g_load->stream.avail_in -= verified_bytes;
+							g_load->stream.total_in += verified_bytes;
+
+							auth->block_hash_index += static_cast<std::uint32_t>(batch_chunks);
+							if (auth->block_hash_index == 513)
+							{
+								++auth->hash_table_index;
+								auth->block_hash_index = 0;
+							}
+
+							auth->auth_stream.next_in = const_cast<std::uint8_t*>(base);
+							auth->auth_stream.avail_in = verified_bytes;
+							auth->accum = 0x4000;
+							break;
+						}
+					}
+				}
+
 				if (auth->accum < 0x4000)
 				{
 					if (!refill_raw_stage(g_load))
@@ -1277,16 +2099,17 @@ namespace optimization
 		auto* state = reinterpret_cast<xblock_state_t*>(addr_g_lzxDecmpContext);
 		auto* auth = reinterpret_cast<db_auth_state_t*>(addr_g_dbAuthState);
 		const auto lz4_fn = game::mp::DB_Block_DecompressLZ4;
+		const auto zlib_fn = reinterpret_cast<int (*)(const void*, void*, int, int)>(addr_db_block_decompress_zlib);
 		const bool prof = is_enabled(db_profile_loads);
 
-		struct lz4_block_desc_t
+		struct block_desc_t
 		{
 			std::uint32_t comp_offset;
 			std::uint32_t comp_size;
 			std::uint32_t uncomp_size;
 			std::uint64_t ring_pos;
 		};
-		lz4_block_desc_t batch[max_batch_blocks]{};
+		block_desc_t batch[max_batch_blocks]{};
 
 		while (!cancel.load(std::memory_order_relaxed))
 		{
@@ -1315,9 +2138,11 @@ namespace optimization
 				continue;
 			}
 
+			const bool is_lz4 = (state->decompression_func == lz4_fn);
+			const bool is_zlib = (state->decompression_func == zlib_fn);
 			const bool can_batch =
 				*game::g_compressor == 4 &&
-				state->decompression_func == lz4_fn &&
+				(is_lz4 || is_zlib) &&
 				state->pending_size == 0 &&
 				state->header_compressed_size == 0 &&
 				state->uncomp_size_left > 0 &&
@@ -1383,7 +2208,7 @@ namespace optimization
 					}
 
 					const auto t0 = prof ? load_clock::now() : load_clock::time_point{};
-					std::atomic<bool> lz4_failed{false};
+					std::atomic<bool> block_failed{false};
 
 					worker_pool.parallel_for(batch_count, [&](const std::size_t idx)
 					{
@@ -1392,9 +2217,13 @@ namespace optimization
 						const bool wraps = (ridx + b.uncomp_size) > ring_size;
 						std::uint8_t* dst = wraps ? wrap_scratch : (ring + ridx);
 
-						if (lz4_fn(comp_stage + b.comp_offset, dst, static_cast<int>(b.comp_size), static_cast<int>(b.uncomp_size)) == 0)
+						const bool ok_block = is_lz4
+							? (lz4_fn(comp_stage + b.comp_offset, dst, static_cast<int>(b.comp_size), static_cast<int>(b.uncomp_size)) != 0)
+							: decompress_zlib_block_tls(comp_stage + b.comp_offset, dst, static_cast<int>(b.comp_size), static_cast<int>(b.uncomp_size));
+
+						if (!ok_block)
 						{
-							lz4_failed.store(true, std::memory_order_relaxed);
+							block_failed.store(true, std::memory_order_relaxed);
 							return;
 						}
 
@@ -1406,10 +2235,17 @@ namespace optimization
 
 					if (prof)
 					{
-						profile.lz4_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+						if (is_lz4)
+						{
+							profile.lz4_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+						}
+						else
+						{
+							profile.zlib_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
+						}
 					}
 
-					if (lz4_failed.load(std::memory_order_relaxed))
+					if (block_failed.load(std::memory_order_relaxed))
 					{
 						signal_error();
 						break;
@@ -1436,7 +2272,8 @@ namespace optimization
 				break;
 			}
 
-			const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(left, fallback_chunk));
+			const auto max_fb = (state->decompression_func == nullptr) ? max_uncomp_block : fallback_chunk;
+			const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(left, max_fb));
 			wait_for_ring_space(chunk);
 			if (cancel.load(std::memory_order_relaxed))
 			{
@@ -1446,7 +2283,13 @@ namespace optimization
 			const auto ridx = static_cast<std::size_t>(cur_p & ring_mask);
 			const auto contiguous = std::min(chunk, ring_size - ridx);
 
+			const auto fb_t0 = prof ? load_clock::now() : load_clock::time_point{};
 			db_read_x_file_hook.invoke<unsigned int>(ring + ridx, contiguous, 0);
+			if (prof)
+			{
+				profile.fallback_ns.fetch_add(ns_since(fb_t0), std::memory_order_relaxed);
+				profile.fallback_bytes.fetch_add(contiguous, std::memory_order_relaxed);
+			}
 			publish_produced(cur_p + contiguous);
 		}
 	}
@@ -1687,7 +2530,7 @@ namespace optimization
 		staged_jobs.reserve(batch_size);
 
 		in_flight.fetch_add(1, std::memory_order_acq_rel);
-		worker_pool.enqueue([this, batch = std::move(batch)]()
+		shader_pool.enqueue([this, batch = std::move(batch)]()
 		{
 			for (const auto& job : *batch)
 			{
@@ -1790,6 +2633,16 @@ namespace optimization
 		}
 	}
 
+	void shader_system_t::flush()
+	{
+		flush_pending_sync();
+		flush_staged_batch();
+		if (is_enabled(db_profile_loads) && std::strncmp(current_zone, "techsets_", 9) == 0)
+		{
+			profile.shaders_compiled.store(compiled_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		}
+	}
+
 	void shader_system_t::wait_all()
 	{
 		flush_pending_sync();
@@ -1807,11 +2660,6 @@ namespace optimization
 			{
 				profile.shader_wait_ns.fetch_add(ns_since(t0), std::memory_order_relaxed);
 			}
-		}
-
-		if (prof)
-		{
-			profile.shaders_compiled.store(compiled_count.load(std::memory_order_relaxed), std::memory_order_relaxed);
 		}
 
 		arena.reset();
@@ -2238,6 +3086,9 @@ namespace optimization
 			const auto io_mb = profile.io_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
 			const auto hash_ms = profile.hash_ns.load(std::memory_order_relaxed) / 1'000'000;
 			const auto lz4_ms = profile.lz4_ns.load(std::memory_order_relaxed) / 1'000'000;
+			const auto zlib_ms = profile.zlib_ns.load(std::memory_order_relaxed) / 1'000'000;
+			const auto fb_ms = profile.fallback_ns.load(std::memory_order_relaxed) / 1'000'000;
+			const auto fb_mb = profile.fallback_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
 			const auto sh_cnt = profile.shaders_compiled.load(std::memory_order_relaxed);
 			const auto sh_ms = profile.shader_wait_ns.load(std::memory_order_relaxed) / 1'000'000;
 			const auto pak_cnt = profile.pak_count.load(std::memory_order_relaxed);
@@ -2246,17 +3097,29 @@ namespace optimization
 			const auto snd_mb = profile.sound_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
 			const auto snd_bg_mb = profile.sound_bg_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
 
+			char extra[160]{};
+			int epos = 0;
+			if (zlib_ms > 0 || fb_ms >= 5)
+			{
+				epos += snprintf(extra + epos, sizeof(extra) - epos, ", zlib %llims, fb %llims/%.1fMB", zlib_ms, fb_ms, fb_mb);
+			}
+			if (profile.prefetch_hit.load(std::memory_order_relaxed))
+			{
+				const auto pf_ms = profile.prefetch_wait_ns.load(std::memory_order_relaxed) / 1'000'000;
+				epos += snprintf(extra + epos, sizeof(extra) - epos, ", pf %llims", pf_ms);
+			}
+
 			if (snd_bg_mb > 0.0)
 			{
 				console::info(
-					"Loaded fastfile %s (took %lli ms | io %llims/%.1fMB, hash %llims, lz4 %llims, shaders %u/%llims, paks %u/%llims, sounds %llims [bg %.1fMB])\n",
-					current_zone, ms, io_ms, io_mb, hash_ms, lz4_ms, sh_cnt, sh_ms, pak_cnt, pak_ms, snd_ms, snd_bg_mb);
+					"Loaded fastfile %s (took %lli ms | io %llims/%.1fMB, hash %llims, lz4 %llims%s, shaders %u/%llims, paks %u/%llims, sounds %llims [bg %.1fMB])\n",
+					current_zone, ms, io_ms, io_mb, hash_ms, lz4_ms, extra, sh_cnt, sh_ms, pak_cnt, pak_ms, snd_ms, snd_bg_mb);
 			}
 			else
 			{
 				console::info(
-					"Loaded fastfile %s (took %lli ms | io %llims/%.1fMB, hash %llims, lz4 %llims, shaders %u/%llims, paks %u/%llims, sounds %llims/%.1fMB)\n",
-					current_zone, ms, io_ms, io_mb, hash_ms, lz4_ms, sh_cnt, sh_ms, pak_cnt, pak_ms, snd_ms, snd_mb);
+					"Loaded fastfile %s (took %lli ms | io %llims/%.1fMB, hash %llims, lz4 %llims%s, shaders %u/%llims, paks %u/%llims, sounds %llims/%.1fMB)\n",
+					current_zone, ms, io_ms, io_mb, hash_ms, lz4_ms, extra, sh_cnt, sh_ms, pak_cnt, pak_ms, snd_ms, snd_mb);
 			}
 		}
 		else
@@ -2289,6 +3152,7 @@ namespace optimization
 	{
 		if (!game::environment::is_sp())
 		{
+			shader_sys.wait_all();
 			async_sounds.cancel_and_wait_zones(unload_zones, unload_count);
 		}
 	}
@@ -2316,7 +3180,22 @@ namespace optimization
 				true, game::DVAR_ARCHIVE, "Pause non-urgent image streaming while a fastfile is loading (faster loads, blurry textures meanwhile)");
 
 			db_large_read_buffers = dvars::register_bool("db_largeReadBuffers",
-				true, game::DVAR_ARCHIVE, "Use 4 MB double-buffered unbuffered read stages instead of 256 KB");
+				true, game::DVAR_ARCHIVE, "Use double-buffered unbuffered read stages instead of 256 KB");
+
+			db_read_stage_mb = dvars::register_int("db_readStageMB",
+				2, 1, 16, game::DVAR_ARCHIVE, "Size in MB of each double-buffered fastfile read stage");
+
+			db_prefetch_zones = dvars::register_bool("db_prefetchZones",
+				true, game::DVAR_ARCHIVE, "Concurrently prefetch queued small and transient fastfiles off disk");
+
+			db_prefetch_max_mb = dvars::register_int("db_prefetchMaxMB",
+				16, 1, 64, game::DVAR_ARCHIVE, "Maximum fastfile size in MB eligible for background prefetch");
+
+			db_prefetch_concurrent = dvars::register_int("db_prefetchConcurrent",
+				1, 1, 8, game::DVAR_ARCHIVE, "Maximum concurrent background fastfile prefetch reads");
+
+			shader_pool.thread_priority = THREAD_PRIORITY_BELOW_NORMAL;
+			shader_pool.max_threads = 3;
 
 			db_parallel_zone_load = dvars::register_bool("db_parallelZoneLoad",
 				true, game::DVAR_ARCHIVE, "Pipeline fastfile reading, hashing, and parallel LZ4 decompression ahead of asset loading");
@@ -2330,11 +3209,17 @@ namespace optimization
 			db_fast_pak_headers = dvars::register_bool("db_fastPakHeaders",
 				true, game::DVAR_ARCHIVE, "Decrypt imagefile pak headers using AES-NI with exact-sized reads");
 
+			db_pak_header_cache = dvars::register_bool("db_pakHeaderCache",
+				true, game::DVAR_ARCHIVE, "Cache decrypted imagefile pak headers on disk to avoid HDD seeks on boot");
+
 			db_profile_loads = dvars::register_bool("db_profileLoads",
 				true, game::DVAR_ARCHIVE, "Print per-zone timing breakdown (io, hash, lz4, shaders, paks, sounds)");
 
 			large_read_buf = static_cast<std::uint8_t*>(
-				VirtualAlloc(nullptr, 2 * large_read_stage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+				VirtualAlloc(nullptr, 2 * max_read_stage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+
+			utils::hook::call(0x1402BF965, db_begin_zone_batch_asm());
+			utils::hook::call(0x1402BF9AF, db_refresh_transient_batch_stub);
 
 			// 4 MB double-buffered read stages
 			db_read_x_file_stage_hook.create(game::mp::DB_ReadXFileStage, db_read_x_file_stage_stub);
@@ -2381,6 +3266,7 @@ namespace optimization
 				utils::hook::call(0x14029496D, load_create_ds_stub);
 				utils::hook::call(0x14029486D, load_create_cs_stub);
 				utils::hook::call(0x14028DA91, db_free_x_zone_temp_memory_stub);
+				db_post_load_x_zone_hook.create(0x1402BE3B0, db_post_load_x_zone_stub); // DB_PostLoadXZone
 			}
 
 			// skip temp priority syscalls on the db thread

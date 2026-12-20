@@ -24,6 +24,7 @@ namespace fastfiles
 	};
 
 	bool exists(const std::string& zone, bool ignore_usermap = false);
+	bool resolve_fastfile_path(const std::string& filename, bool check_loc_folder, std::string* out_path);
 	std::string get_current_fastfile();
 	std::string get_load_state();
 	void enum_assets(game::XAssetType type, const std::function<void(game::XAssetHeader)>& callback, bool include_override);

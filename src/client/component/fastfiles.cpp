@@ -2278,6 +2278,7 @@ namespace fastfiles
 			reallocate_asset_pool_multiplier<game::ASSET_TYPE_TTF, 2>();
 			reallocate_asset_pool_multiplier<game::ASSET_TYPE_LOADED_SOUND, 2>();
 			reallocate_asset_pool_multiplier<game::ASSET_TYPE_LOCALIZE_ENTRY, 2>();
+			reallocate_asset_pool_multiplier<game::ASSET_TYPE_REVERB_PRESET, 2>();
 		}
 	}
 
@@ -2375,6 +2376,94 @@ namespace fastfiles
 		if (handle != INVALID_HANDLE_VALUE)
 		{
 			CloseHandle(handle);
+			return true;
+		}
+
+		return false;
+	}
+
+	bool resolve_fastfile_path(const std::string& filename, const bool check_loc_folder, std::string* out_path)
+	{
+		if (check_loc_folder && game::DB_IsLocalized(filename.data()))
+		{
+			if (resolve_fastfile_path(filename, false, out_path))
+			{
+				return true;
+			}
+
+			const auto loc_folder = game::SEH_GetCurrentLanguageName() + "/"s;
+			if (fastfile_index.lookup(loc_folder + filename, out_path) ||
+				fastfile_index.lookup("zone/"s + loc_folder + filename, out_path))
+			{
+				return true;
+			}
+		}
+		else if (fastfile_index.lookup(filename, out_path) ||
+			fastfile_index.lookup("zone/"s + filename, out_path))
+		{
+			return true;
+		}
+
+		static std::mutex root_mutex;
+		static std::unordered_map<std::string, std::string> root_files;
+		static std::string root_lang;
+		static bool root_scanned = false;
+
+		const std::string lang = game::SEH_GetCurrentLanguageName();
+		const auto key = fastfile_index_t::to_lower_copy(filename);
+		const bool is_loc = check_loc_folder && game::DB_IsLocalized(filename.data());
+		const auto lang_prefix = fastfile_index_t::to_lower_copy(lang) + "/";
+
+		std::lock_guard _(root_mutex);
+		if (!root_scanned || root_lang != lang)
+		{
+			root_files.clear();
+			const auto* fs_basepath = game::Dvar_FindVar("fs_basepath");
+			const std::filesystem::path base = (fs_basepath && fs_basepath->current.string && fs_basepath->current.string[0])
+				? std::filesystem::path(fs_basepath->current.string)
+				: std::filesystem::current_path();
+
+			auto scan = [&](const std::filesystem::path& dir, const std::string& prefix)
+			{
+				std::error_code ec{};
+				if (!std::filesystem::is_directory(dir, ec))
+				{
+					return;
+				}
+				for (const auto& entry : std::filesystem::directory_iterator(dir, ec))
+				{
+					if (ec || !entry.is_regular_file(ec))
+					{
+						continue;
+					}
+					const auto& p = entry.path();
+					if (fastfile_index_t::to_lower_copy(p.extension().string()) == ".ff")
+					{
+						root_files.try_emplace(prefix + fastfile_index_t::to_lower_copy(p.filename().string()), p.generic_string());
+					}
+				}
+			};
+
+			scan(base / "zone", "");
+			if (!lang.empty())
+			{
+				scan(base / "zone" / lang, lang_prefix);
+			}
+			root_lang = lang;
+			root_scanned = true;
+		}
+
+		if (is_loc)
+		{
+			if (const auto it = root_files.find(lang_prefix + key); it != root_files.end())
+			{
+				*out_path = it->second;
+				return true;
+			}
+		}
+		if (const auto it = root_files.find(key); it != root_files.end())
+		{
+			*out_path = it->second;
 			return true;
 		}
 
