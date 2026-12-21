@@ -17,7 +17,8 @@ namespace exception
 				| MiniDumpWithProcessThreadData //
 				| MiniDumpWithFullMemoryInfo //
 				| MiniDumpWithThreadInfo //
-				| MiniDumpWithUnloadedModules;
+				| MiniDumpWithUnloadedModules
+				| MiniDumpWithIndirectlyReferencedMemory;
 
 			return static_cast<MINIDUMP_TYPE>(type);
 		}
