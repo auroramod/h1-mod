@@ -787,6 +787,23 @@ namespace fastfiles
 			game::DB_LoadXAssets(zone_info, zone_count, sync_mode);
 		}
 
+		void db_load_level_zones_stub(game::XZoneInfo* zone_info, unsigned int zone_count, game::DBSyncMode sync_mode)
+		{
+			const char* base_mapname{};
+			if (zone_count == 0 || !game::Com_IsAddonMap(zone_info[zone_count - 1].name, &base_mapname))
+			{
+				game::DB_LoadXAssets(zone_info, zone_count, sync_mode);
+				return;
+			}
+
+			std::vector<game::XZoneInfo> zones(zone_info, zone_info + zone_count);
+			const auto base_zone = zones.back();
+			zones.back().allocFlags = game::DB_ZONE_GAME | game::DB_ZONE_CUSTOM;
+			zones.push_back({base_mapname, base_zone.allocFlags, base_zone.freeFlags});
+
+			game::DB_LoadXAssets(zones.data(), static_cast<std::uint32_t>(zones.size()), sync_mode);
+		}
+
 		char wait_for_vlobby_stub(const char* zone, int a2)
 		{
 			static const auto virtual_lobby_map = *reinterpret_cast<game::dvar_t**>(0x1425F6DA0); // virtualLobbyMap
@@ -2607,6 +2624,11 @@ namespace fastfiles
 
 				// Don't sys_error if aipaths are missing
 				utils::hook::call(0x1402F8EE9, db_find_aipaths_stub);
+
+				// load the base map zone after an addon map zone (so_/sp_ maps)
+				utils::hook::call(0x1401F3043, db_load_level_zones_stub);
+				utils::hook::call(0x1401F309B, db_load_level_zones_stub);
+				utils::hook::call(0x1401F3103, db_load_level_zones_stub);
 			}
 			else
 			{

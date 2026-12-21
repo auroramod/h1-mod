@@ -24,6 +24,27 @@ namespace game_module
 		decltype(&GetModuleFileNameA) orig_get_module_file_name_a = &GetModuleFileNameA;
 		decltype(&GetModuleFileNameW) orig_get_module_file_name_w = &GetModuleFileNameW;
 
+		std::wstring host_path;
+		std::wstring host_loader_name;
+
+		template <typename T>
+		DWORD copy_host_path(T* filename, const DWORD size)
+		{
+			if (!filename || size == 0)
+			{
+				SetLastError(ERROR_INSUFFICIENT_BUFFER);
+				return 0;
+			}
+
+			std::basic_string<T> path(host_path.begin(), host_path.end());
+			const auto length = static_cast<DWORD>(std::min<std::size_t>(path.size(), size - 1));
+			std::memcpy(filename, path.data(), length * sizeof(T));
+			filename[length] = 0;
+
+			SetLastError(length < path.size() ? ERROR_INSUFFICIENT_BUFFER : ERROR_SUCCESS);
+			return length < path.size() ? size : length;
+		}
+
 		HMODULE __stdcall get_module_handle_a(const LPCSTR module_name)
 		{
 			if (!module_name)
@@ -79,6 +100,11 @@ namespace game_module
 				hmodule = get_host_module();
 			}
 
+			if (!host_path.empty() && utils::nt::library(hmodule) == get_host_module())
+			{
+				return copy_host_path(filename, size);
+			}
+
 			return orig_get_module_file_name_a(hmodule, filename, size);
 		}
 
@@ -95,7 +121,41 @@ namespace game_module
 				hmodule = get_host_module();
 			}
 
+			if (!host_path.empty() && utils::nt::library(hmodule) == get_host_module())
+			{
+				return copy_host_path(filename, size);
+			}
+
 			return orig_get_module_file_name_w(hmodule, filename, size);
+		}
+
+		void rename_host_loader_entry()
+		{
+			const auto* peb = reinterpret_cast<PPEB>(__readgsqword(0x60));
+			auto* const head = &peb->Ldr->InMemoryOrderModuleList;
+			for (auto* link = head->Flink; link != head; link = link->Flink)
+			{
+				auto* entry = CONTAINING_RECORD(link, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
+				if (entry->DllBase != get_host_module().get_ptr())
+				{
+					continue;
+				}
+
+				wchar_t buffer[MAX_PATH]{};
+				GetModuleFileNameW(nullptr, buffer, static_cast<DWORD>(std::size(buffer)));
+				host_path = buffer;
+				host_loader_name = std::filesystem::path(host_path).replace_filename("h1_sp64_ship.exe").wstring();
+
+				entry->FullDllName.Buffer = host_loader_name.data();
+				entry->FullDllName.Length = static_cast<USHORT>(host_loader_name.size() * sizeof(wchar_t));
+				entry->FullDllName.MaximumLength = static_cast<USHORT>(entry->FullDllName.Length + sizeof(wchar_t));
+
+				file_name_a_hook.create(&GetModuleFileNameA, &get_module_file_name_a);
+				file_name_w_hook.create(&GetModuleFileNameW, &get_module_file_name_w);
+				orig_get_module_file_name_a = file_name_a_hook.get<std::remove_pointer_t<decltype(orig_get_module_file_name_a)>>();
+				orig_get_module_file_name_w = file_name_w_hook.get<std::remove_pointer_t<decltype(orig_get_module_file_name_w)>>();
+				return;
+			}
 		}
 
 		void hook_module_resolving()
@@ -154,6 +214,11 @@ namespace game_module
 			hook_module_resolving();
 #else
 			assert(get_host_module() == get_game_module());
+
+			if (game::environment::is_sp())
+			{
+				rename_host_loader_entry();
+			}
 #endif
 		}
 	};
