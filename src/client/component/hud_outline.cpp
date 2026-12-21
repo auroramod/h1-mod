@@ -1310,6 +1310,11 @@ namespace hud_outline
     public:
         void post_unpack() override
         {
+            if (game::environment::is_sp())
+            {
+                return;
+            }
+
             // todo:
             // - implement cg_s logic for scopes
 
