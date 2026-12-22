@@ -84,23 +84,33 @@ namespace gui::asset_list::stringtable
 				ImGuiTableFlags_ScrollX |
 				ImGuiTableFlags_ScrollY;
 
-			const auto size = ImGui::GetContentRegionAvail();
-
 			if (ImGui::Button("copy all"))
 			{
 				copy_table(asset);
 			}
 
-			if (ImGui::BeginTable(asset->name, asset->columnCount, flags, size))
+			constexpr auto max_columns = 64;
+			const auto column_count = std::min(asset->columnCount, max_columns);
+			auto first_column = 0;
+
+			if (asset->columnCount > max_columns)
+			{
+				auto* column_offset = ImGui::GetStateStorage()->GetIntRef(ImGui::GetID("first column"));
+				ImGui::SliderInt("first column", column_offset, 0, asset->columnCount - max_columns, "%d", ImGuiSliderFlags_AlwaysClamp);
+				first_column = std::clamp(*column_offset, 0, asset->columnCount - max_columns);
+			}
+
+			const auto size = ImGui::GetContentRegionAvail();
+			if (ImGui::BeginTable(asset->name, column_count, flags, size))
 			{
 				for (auto row = 0; row < asset->rowCount; row++)
 				{
 					ImGui::TableNextRow();
 
-					for (auto column = 0; column < asset->columnCount; column++)
+					for (auto column = 0; column < column_count; column++)
 					{
 						ImGui::TableSetColumnIndex(column);
-						const auto index = (row * asset->columnCount) + column;
+						const auto index = (row * asset->columnCount) + first_column + column;
 						const auto string_value = asset->values[index].string;
 						if (string_value == nullptr)
 						{

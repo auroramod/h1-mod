@@ -27,10 +27,12 @@ namespace gui::asset_list::weapon
 #define DRAW_ASSET_PROPERTY_COPY(__name__) \
 		ImGui::Text(#__name__ ": "); \
 		ImGui::SameLine(); \
+		ImGui::PushID(#__name__); \
 		if (ImGui::Button(asset->__name__)) \
 		{ \
 			gui::copy_to_clipboard(asset->__name__); \
 		} \
+		ImGui::PopID(); \
 
 
 		bool draw_weapon_window(game::WeaponDef* asset)
@@ -38,17 +40,21 @@ namespace gui::asset_list::weapon
 			ImGui::SetNextItemOpen(true, ImGuiCond_FirstUseEver);
 			DRAW_ASSET_PROPERTY_COPY(szInternalName);
 			DRAW_ASSET_PROPERTY_COPY(szDisplayName);
-			DRAW_ASSET_PROPERTY_COPY(killIcon->name);
 
-			if (asset->gunModel[0] != nullptr)
+			if (asset->killIcon != nullptr)
+			{
+				DRAW_ASSET_PROPERTY_COPY(killIcon->name);
+			}
+
+			if (asset->gunModel != nullptr && asset->gunModel[0] != nullptr)
 			{
 				ImGui::Text("gun model: %s", asset->gunModel[0]->name);
 				add_view_button(0, game::ASSET_TYPE_XMODEL, asset->gunModel[0]->name);
 			}
 
-			if (asset->worldModel[0] != nullptr)
+			if (asset->worldModel != nullptr && asset->worldModel[0] != nullptr)
 			{
-				ImGui::Text("world model: %s", asset->gunModel[0]->name);
+				ImGui::Text("world model: %s", asset->worldModel[0]->name);
 				add_view_button(1, game::ASSET_TYPE_XMODEL, asset->worldModel[0]->name);
 			}
 
@@ -237,7 +243,7 @@ namespace gui::asset_list::weapon
 
 		void spawn_model(game::WeaponDef* asset)
 		{
-			if (asset->gunModel[0] != nullptr)
+			if (asset->gunModel != nullptr && asset->gunModel[0] != nullptr)
 			{
 				gui::asset_list::xmodel::spawn_xmodel(asset->gunModel[0]);
 			}
