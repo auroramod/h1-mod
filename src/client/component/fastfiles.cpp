@@ -796,10 +796,26 @@ namespace fastfiles
 				return;
 			}
 
+			static std::string techsets_zone;
+			static std::string patch_zone;
+			techsets_zone = "techsets_"s + base_mapname;
+			patch_zone = "patch_"s + base_mapname;
+
 			std::vector<game::XZoneInfo> zones(zone_info, zone_info + zone_count);
 			const auto base_zone = zones.back();
 			zones.back().allocFlags = game::DB_ZONE_GAME | game::DB_ZONE_CUSTOM;
+
+			if (exists(techsets_zone))
+			{
+				zones.push_back({techsets_zone.data(), base_zone.allocFlags, base_zone.freeFlags});
+			}
+
 			zones.push_back({base_mapname, base_zone.allocFlags, base_zone.freeFlags});
+
+			if (exists(patch_zone))
+			{
+				zones.push_back({patch_zone.data(), base_zone.allocFlags, base_zone.freeFlags});
+			}
 
 			game::DB_LoadXAssets(zones.data(), static_cast<std::uint32_t>(zones.size()), sync_mode);
 		}
