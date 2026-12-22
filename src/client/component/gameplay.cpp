@@ -204,7 +204,7 @@ namespace gameplay
 			a.jmp(0x140499628);
 
 			a.bind(allsolid);
-			a.jmp(0x1406878D4);
+			a.jmp(0x14049962A);
 		}
 
 		void pm_trace_stub(utils::hook::assembler& a)

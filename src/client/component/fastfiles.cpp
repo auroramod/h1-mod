@@ -2523,13 +2523,13 @@ namespace fastfiles
 
 	void enum_asset_entries(const game::XAssetType type, const std::function<void(game::XAssetEntry*)>& callback, bool include_override)
 	{
-		constexpr auto max_asset_count = 130000;
-		auto hash = &game::mp::db_hashTable[0];
+		const auto max_asset_count = SELECT_VALUE(155000, 130000);
+		auto hash = &game::db_hashTable[0];
 		for (auto c = 0; c < max_asset_count; c++)
 		{
 			for (auto i = *hash; i; )
 			{
-				const auto entry = &game::mp::g_assetEntryPool[i];
+				const auto entry = &game::g_assetEntryPool[i];
 
 				if (entry->asset.type == type)
 				{
@@ -2540,7 +2540,7 @@ namespace fastfiles
 						auto next_ovveride = entry->nextOverride;
 						while (next_ovveride)
 						{
-							const auto override = &game::mp::g_assetEntryPool[next_ovveride];
+							const auto override = &game::g_assetEntryPool[next_ovveride];
 							callback(override);
 							next_ovveride = override->nextOverride;
 						}

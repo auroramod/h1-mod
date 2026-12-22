@@ -81,8 +81,8 @@ namespace game
 
 	WEAK symbol<int(int entnum)> Agent_IsScripted{0x0, 0x14044FBA0};
 
-	WEAK symbol<void(float (*axis)[3], float* angles)> AxisToAngles{0x0, 0x1404EF210};
-	WEAK symbol<void(float* angles, float* forward, float* right, float* up)> AngleVectors{0x0, 0x1404F4390};
+	WEAK symbol<void(float (*axis)[3], float* angles)> AxisToAngles{0x14040ED40, 0x1404EF210};
+	WEAK symbol<void(float* angles, float* forward, float* right, float* up)> AngleVectors{0x1404144F0, 0x1404F4390};
 
 	WEAK symbol<void(int localClientNum, int controllerIndex, const char* buffer,
 		void (int, int, const char*))> Cbuf_ExecuteBufferInternal{0x1403765B0, 0x1404034C0};
@@ -261,7 +261,7 @@ namespace game
 	WEAK symbol<void(int)> R_IssueRenderCommands{0x0, 0x1405FEC30};
 	WEAK symbol<bool(__int64 a1, int a2, int a3, int a4, int width, int height, int numChannels, void* buffer)> R_TakeScreenshot{0x0, 0x1400937F0};
 	WEAK symbol<void(XModel* model, game::GfxScaledPlacement* placement, unsigned int renderFlags, 
-		unsigned __int16* cachedLightingHandle, float* colorLit, float* colorUnlit, float* colorEmissive)> R_FilterXModelIntoScene{0x0, 0x1405B99E0};
+		unsigned __int16* cachedLightingHandle, float* colorLit, float* colorUnlit, float* colorEmissive)> R_FilterXModelIntoScene{0x14053BAB0, 0x1405B99E0};
 
 	WEAK symbol<char* (GfxImage* image, uint32_t width, uint32_t height, uint32_t depth, uint32_t mipCount,
 		uint32_t imageFlags, DXGI_FORMAT imageFormat, const char* name, const D3D11_SUBRESOURCE_DATA* initData)> Image_Setup{0x140560740, 0x1405DCF90};
@@ -399,7 +399,7 @@ namespace game
 	WEAK symbol<int(const char* text, int maxChars, Font_s* font, float scale)> UI_TextWidth{0x1403F5D90, 0x0};
 	WEAK symbol<void(void* dc, void* menuList, int close)> UI_AddMenuList{0x0, 0x1404E6E30};
 	WEAK symbol<void*(const char* name)> UI_LoadMenus{0x0, 0x1404E98A0};
-	WEAK symbol<void(int, const char*, int)> UI_PlayLocalSoundAliasByName{0x0, 0x140658790};
+	WEAK symbol<void(int, const char*, int)> UI_PlayLocalSoundAliasByName{0x1405D7B50, 0x140658790};
 
 	WEAK symbol<const char*(const char* string)> UI_SafeTranslateString{0x1403840A0, 0x14041C580};
 	WEAK symbol<void(ScreenPlacement* scrPlace, const char* text, rectDef_s* rect, Font_s* font, float x, float y,
@@ -465,10 +465,17 @@ namespace game
 
 	WEAK symbol<void*> g_assetPool{0x140EC9FB0, 0x140FEB5D0};
 	WEAK symbol<const char*> g_assetNames{0x140991BA0, 0x140FEA240};
+	WEAK symbol<unsigned int> g_zoneCount{0x142976408, 0x143498F0C};
+	WEAK symbol<int> db_hashTable{0x1428B7F80, 0x143411FA0};
+	WEAK symbol<XAssetEntry> g_assetEntryPool{0x144143A90, 0x144CFDCD0};
 	WEAK symbol<XZoneInfoInternal> g_zoneInfo{0x0, 0x145122460};
 	WEAK symbol<unsigned short> g_zoneIndex{0x0, 0x1434A9B68};
 
 	WEAK symbol<DB_FileSysInterface*> db_fs{0x1425C1168, 0x1413F8F78};
+
+	WEAK symbol<HWND> main_window{0x14D64D4A0, 0x14DDFCB80};
+	WEAK symbol<bool> mouse_initialized{0x14D64995D, 0x14DDF84D5};
+	WEAK symbol<int> present_skip_frames{0x14D64D504, 0x14DDFCBE0};
 
 	WEAK symbol<int> keyCatchers{0x14252AF70, 0x142D0BA9C};
 	WEAK symbol<PlayerKeyState> playerKeys{0x142395B0C, 0x142C19AFC};
@@ -515,10 +522,6 @@ namespace game
 		WEAK symbol<connect_state_t> connect_state{0x0, 0x14318C650};
 
 		WEAK symbol<XZone> g_zones{0x0, 0x1450F56D0};
-		WEAK symbol<unsigned int> g_zoneCount{0x0, 0x143498F0C};
-
-		WEAK symbol<int> db_hashTable{0x0, 0x143411FA0};
-		WEAK symbol<XAssetEntry> g_assetEntryPool{0x0, 0x144CFDCD0};
 
 		WEAK symbol<PackedLoadedSound*> db_packedLoadedSounds{0x0, 0x14533C9F0};
 		WEAK symbol<int> db_packedLoadedSoundCount{0x0, 0x14534C3F0};
@@ -539,7 +542,7 @@ namespace game
 		WEAK symbol<playerState_s*> playerState{0x0, 0x14CAAC780};
 	}
 
-	WEAK symbol<int64_t(ID3D11Buffer**)> R_DestroyComputeBuffers{0x0, 0x140091AD0};
+	WEAK symbol<int64_t(ID3D11Buffer**)> R_DestroyComputeBuffers{0x14007C550, 0x140091AD0};
 	WEAK symbol<refdef_t*> refdef{0x0, 0x142917A28};
 	WEAK symbol<PathData> pathdata{0x0, 0x1461D9090};
 	WEAK symbol<unsigned __int64(pathnode_t* node, float* pos)> WorldifyPosFromParent{0x0, 0x140320FB0};
@@ -550,6 +553,9 @@ namespace game
 		WEAK symbol<gentity_s> g_entities{0x1456E74D0, 0x0};
 
 		WEAK symbol<XZone> g_zones{0x1445FE990, 0x0};
+
+		// not behind a pointer like in mp
+		WEAK symbol<refdef_t> refdef{0x1420F4EB0, 0x0};
 	}
 
 	namespace hks

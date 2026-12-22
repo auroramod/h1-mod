@@ -1609,7 +1609,7 @@ namespace d3d11
 	public:
 		void post_unpack() override
 		{
-			if (game::environment::is_dedi() || game::environment::is_sp())
+			if (game::environment::is_dedi())
 			{
 				return;
 			}
@@ -1637,7 +1637,7 @@ namespace d3d11
 
 		void* load_import(const std::string& library, const std::string& function) override
 		{
-			if (function == "D3D11CreateDevice" && (!game::environment::is_dedi() && !game::environment::is_sp()))
+			if (function == "D3D11CreateDevice" && !game::environment::is_dedi())
 			{
 				return d3d11_create_device_stub;
 			}

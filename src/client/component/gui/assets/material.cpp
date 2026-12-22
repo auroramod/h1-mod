@@ -164,7 +164,7 @@ namespace gui::asset_list::material
 					if (ImGui::DragFloat4("##constant", asset->constantTable[i].literal, 0.01f))
 					{
 						copy_constant_table_to_cbt(asset);
-						utils::hook::invoke<void>(SELECT_VALUE(0x140691200, 0x1405E99E0), asset->constantBufferCount, asset); // refresh buffers
+						utils::hook::invoke<void>(SELECT_VALUE(0x14056DCA0, 0x1405E99E0), asset->constantBufferCount, asset); // refresh buffers
 					}
 					ImGui::PopID();
 				}

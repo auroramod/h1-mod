@@ -395,7 +395,7 @@ namespace gui::asset_list::xmodel
 
 	void spawn_xmodel(game::XModel* asset, const float scale)
 	{
-		const auto refdef = (*game::refdef);
+		game::refdef_t* refdef = game::environment::is_sp() ? &game::sp::refdef[0] : *game::refdef;
 		if (!game::CL_IsCgameInitialized() || refdef == nullptr)
 		{
 			return;
@@ -467,7 +467,7 @@ namespace gui::asset_list::xmodel
 	public:
 		void post_unpack() override
 		{
-			r_generate_sorted_draw_surfs_hook.create(SELECT_VALUE(0x1401BFC60, 0x1400EB7A0), r_generate_sorted_draw_surfs_stub); // R_GenerateSortedDrawSurfs
+			r_generate_sorted_draw_surfs_hook.create(SELECT_VALUE(0x14058C670, 0x1400EB7A0), r_generate_sorted_draw_surfs_stub); // R_GenerateSortedDrawSurfs
 
 			scheduler::loop(update, scheduler::main);
 

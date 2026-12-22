@@ -67,7 +67,7 @@ namespace gui
 			ImGui::CreateContext();
 			ImGui::StyleColorsDark();
 
-			ImGui_ImplWin32_Init(*reinterpret_cast<HWND*>(0x14DDFCB80)); // hWnd
+			ImGui_ImplWin32_Init(*game::main_window);
 			ImGui_ImplDX11_Init(device, device_context);
 
 			initialized = true;
@@ -90,12 +90,12 @@ namespace gui
 		{
 			if (!toggled)
 			{
-				*reinterpret_cast<std::uint8_t*>(0x14DDF84D5) = 0;
+				*game::mouse_initialized = false;
 				*game::keyCatchers |= 0x10;
 			}
 			else
 			{
-				*reinterpret_cast<std::uint8_t*>(0x14DDF84D5) = 1;
+				*game::mouse_initialized = true;
 				*game::keyCatchers &= ~0x10;
 			}
 			toggled = !toggled;
@@ -287,17 +287,27 @@ namespace gui
 
 		utils::hook::detour wnd_proc_hook;
 
-		char gui_frame_stub()
+		char gui_frame_stub_mp()
 		{
 			const auto result = utils::hook::invoke<char>(0x14064CF80);
 
 			// only draw on frames the game renders
-			if (result == 0 && *reinterpret_cast<int*>(0x14DDFCBE0) <= 0)
+			if (result == 0 && *game::present_skip_frames <= 0)
 			{
 				gui_on_frame();
 			}
 
 			return result;
+		}
+
+		int gui_frame_stub_sp()
+		{
+			if (*game::present_skip_frames <= 0)
+			{
+				gui_on_frame();
+			}
+
+			return *game::present_skip_frames; // original code
 		}
 
 		LRESULT wnd_proc_stub(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -424,16 +434,27 @@ namespace gui
 	public:
 		void post_unpack() override
 		{
-			if (game::environment::is_dedi() || game::environment::is_sp())
+			if (game::environment::is_dedi())
 			{
 				return;
 			}
 
-			utils::hook::call(0x1406222A7, gui_frame_stub);
-			wnd_proc_hook.create(0x1405162D0, wnd_proc_stub); // WndProc
+			if (game::environment::is_sp())
+			{
+				// sp has no call to replace before the present, so take over the skip frame count load
+				utils::hook::nop(0x1405B3527, 9);
+				utils::hook::call(0x1405B3527, gui_frame_stub_sp);
+				utils::hook::set<std::uint16_t>(0x1405B352C, 0xC931); // xor ecx, ecx
+			}
+			else
+			{
+				utils::hook::call(0x1406222A7, gui_frame_stub_mp);
+			}
+
+			wnd_proc_hook.create(SELECT_VALUE(0x1404631D0, 0x1405162D0), wnd_proc_stub); // WndProc
 
 			// weird build number that renders when gui is shown
-			utils::hook::nop(0x1404CE03E, 5);
+			utils::hook::nop(SELECT_VALUE(0x1403F3360, 0x1404CE03E), 5);
 
 			on_frame([]
 			{
@@ -444,7 +465,7 @@ namespace gui
 
 		void pre_destroy() override
 		{
-			if (game::environment::is_dedi() || game::environment::is_sp())
+			if (game::environment::is_dedi())
 			{
 				return;
 			}

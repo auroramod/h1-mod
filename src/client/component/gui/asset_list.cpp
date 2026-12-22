@@ -146,7 +146,7 @@ namespace gui::asset_list
 		{
 			if (ImGui::TreeNode("loaded zones"))
 			{
-				for (auto i = 1u; i <= *game::mp::g_zoneCount; i++)
+				for (auto i = 1u; i <= *game::g_zoneCount; i++)
 				{
 					if (ImGui::Button(fastfiles::get_zone_name(i).data()))
 					{
@@ -187,7 +187,7 @@ namespace gui::asset_list
 
 			if (ImGui::InputText("zone name", &zone_name_filter[type]))
 			{
-				for (auto zone = 0u; zone <= *game::mp::g_zoneCount; zone++)
+				for (auto zone = 0u; zone <= *game::g_zoneCount; zone++)
 				{
 					const auto zone_name = fastfiles::get_zone_name(zone);
 					disabled_zones[type][zone] = !utils::string::strstr_lower(zone_name.data(), zone_name_filter[type].data());
@@ -318,7 +318,7 @@ namespace gui::asset_list
 	public:
 		void post_unpack() override
 		{
-			if (game::environment::is_dedi() || game::environment::is_sp())
+			if (game::environment::is_dedi())
 			{
 				return;
 			}

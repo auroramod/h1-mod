@@ -77,10 +77,7 @@ namespace input
 			cl_char_event_hook.create(SELECT_VALUE(0x1401AB8F0, 0x14024E810), cl_char_event_stub); // CL_CharEvent
 			cl_key_event_hook.create(SELECT_VALUE(0x1401ABC20, 0x14024EA60), cl_key_event_stub); // CL_KeyEvent
 #ifdef _DEBUG
-			if (!game::environment::is_sp())
-			{
-				cl_mouse_move_hook.create(0x140177550, cl_mouse_move_stub); // CL_MouseMove
-			}
+			cl_mouse_move_hook.create(SELECT_VALUE(0x140104760, 0x140177550), cl_mouse_move_stub); // CL_MouseMove
 #endif
 		}
 	};
