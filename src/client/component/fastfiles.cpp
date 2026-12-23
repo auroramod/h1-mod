@@ -389,8 +389,11 @@ namespace fastfiles
 			const std::string usermap_file = utils::string::va("%s.ff", usermap_value.data());
 			const std::string usermap_load_file = utils::string::va("%s_load.ff", usermap_value.data());
 			const std::string usermap_pak_file = utils::string::va("%s.pak", usermap_value.data());
+			const std::string usermap_localized_file = utils::string::va("%s_%s.ff",
+				game::SEH_GetCurrentLanguageCode(), usermap_value.data());
 
-			if (mapname == usermap_file || mapname == usermap_load_file || mapname == usermap_pak_file)
+			if (mapname == usermap_file || mapname == usermap_load_file || mapname == usermap_pak_file ||
+				mapname == usermap_localized_file)
 			{
 				const auto path = utils::string::va("usermaps\\%s\\%s",
 					usermap_value.data(), mapname.data());
@@ -686,17 +689,34 @@ namespace fastfiles
 			return false;
 		}
 
+		std::optional<std::string> find_localized_zone(const std::string& name)
+		{
+			const auto localized_zone = game::SEH_GetCurrentLanguageCode() + "_"s + name;
+			if (!exists(localized_zone))
+			{
+				return {};
+			}
+
+			return {localized_zone};
+		}
+
 		void db_level_load_add_zone_stub(void* load, const char* name, const unsigned int alloc_flags,
 			const size_t size_est)
 		{
 			if (is_builtin_map(name))
 			{
 				game::DB_LevelLoadAddZone(load, name, alloc_flags, size_est);
+				return;
 			}
-			else
+
+			const auto localized_zone = find_localized_zone(name);
+			if (localized_zone.has_value())
 			{
-				game::DB_LevelLoadAddZone(load, name, alloc_flags | game::DB_ZONE_CUSTOM, size_est);
+				const auto localized_flags = (alloc_flags & ~game::DB_ZONE_BASEMAP) | game::DB_ZONE_CUSTOM;
+				game::DB_LevelLoadAddZone(load, localized_zone->data(), localized_flags, 0x40000);
 			}
+
+			game::DB_LevelLoadAddZone(load, name, alloc_flags | game::DB_ZONE_CUSTOM, size_est);
 		}
 
 		void db_find_aipaths_stub(game::XAssetType type, const char* name, int allow_create_default)
@@ -778,13 +798,24 @@ namespace fastfiles
 
 		void db_load_xassets_vlobby_stub(game::XZoneInfo* zone_info, unsigned int zone_count, game::DBSyncMode sync_mode)
 		{
-			if (!is_builtin_map(zone_info->name))
+			if (is_builtin_map(zone_info->name))
 			{
-				set_usermap(zone_info->name);
-				zone_info->allocFlags |= game::DB_ZONE_CUSTOM;
+				game::DB_LoadXAssets(zone_info, zone_count, sync_mode);
+				return;
 			}
 
-			game::DB_LoadXAssets(zone_info, zone_count, sync_mode);
+			set_usermap(zone_info->name);
+			zone_info->allocFlags |= game::DB_ZONE_CUSTOM;
+
+			std::vector<game::XZoneInfo> zones;
+			const auto localized_zone = find_localized_zone(zone_info->name);
+			if (localized_zone.has_value())
+			{
+				zones.push_back({localized_zone->data(), zone_info->allocFlags, 0});
+			}
+
+			merge(&zones, zone_info, zone_count);
+			game::DB_LoadXAssets(zones.data(), static_cast<std::uint32_t>(zones.size()), sync_mode);
 		}
 
 		void db_load_level_zones_stub(game::XZoneInfo* zone_info, unsigned int zone_count, game::DBSyncMode sync_mode)
@@ -804,6 +835,12 @@ namespace fastfiles
 			std::vector<game::XZoneInfo> zones(zone_info, zone_info + zone_count);
 			const auto base_zone = zones.back();
 			zones.back().allocFlags = game::DB_ZONE_GAME | game::DB_ZONE_CUSTOM;
+
+			const auto localized_zone = find_localized_zone(zones.back().name);
+			if (localized_zone.has_value())
+			{
+				zones.insert(zones.end() - 1, {localized_zone->data(), zones.back().allocFlags, 0});
+			}
 
 			if (exists(techsets_zone))
 			{
@@ -2691,7 +2728,7 @@ namespace fastfiles
 				utils::hook::nop(0x1402BDA91, 15);
 				utils::hook::jump(0x1402BDA91, utils::hook::assemble(skip_extra_zones_stub_mp), true);
 
-				// dont load localized zone for custom maps
+				// load the localized zone of a custom map only if it exists
 				utils::hook::call(0x1402BA667, db_level_load_add_zone_stub);
 				reallocate_maps();
 
