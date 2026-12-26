@@ -112,6 +112,58 @@ namespace gui::debug
 			entity_bound_settings.types.emplace_back(entity_draw);
 		}
 
+		constexpr const char* node_type_names[] =
+		{
+			"Error",
+			"Path",
+			"Cover Stand",
+			"Cover Crouch",
+			"Cover Crouch Window",
+			"Cover Prone",
+			"Cover Right",
+			"Cover Left",
+			"Cover Wide Right",
+			"Cover Wide Left",
+			"Cover Multi",
+			"Ambush",
+			"Exposed",
+			"Conceal Stand",
+			"Conceal Crouch",
+			"Conceal Prone",
+			"Door",
+			"Door Interior",
+			"Scripted",
+			"Begin",
+			"End",
+			"Turret",
+			"Guard",
+			"Path 3D",
+			"Cover Up 3D",
+			"Cover Right 3D",
+			"Cover Left 3D",
+			"Exposed 3D",
+			"Scripted 3D",
+			"Begin 3D",
+			"End 3D",
+		};
+		static_assert(std::size(node_type_names) == game::NODE_NUMTYPES);
+
+		const char* get_node_type_name(const unsigned short type)
+		{
+			return type < std::size(node_type_names) ? node_type_names[type] : "Unknown";
+		}
+
+		game::refdef_t* get_refdef()
+		{
+			return game::environment::is_sp() ? &game::sp::refdef[0] : *game::refdef;
+		}
+
+		bool can_draw()
+		{
+			return game::SV_Loaded() && !game::VirtualLobby_Loaded() && game::CL_IsCgameInitialized() &&
+				cl_paused != nullptr && !cl_paused->current.integer;
+		}
+
 		float vector_dot(const float* a, const float* b)
 		{
 			return (a[0] * b[0]) + (a[1] * b[1]) + (a[2] * b[2]);
@@ -141,7 +193,7 @@ namespace gui::debug
 			const auto width = game::ScrPlace_GetViewPlacement()->realViewportSize[0];
 			const auto height = game::ScrPlace_GetViewPlacement()->realViewportSize[1];
 
-			auto refdef = *game::refdef;
+			const auto refdef = get_refdef();
 			if (refdef == nullptr)
 			{
 				return false;
@@ -486,7 +538,7 @@ namespace gui::debug
 				ImGui::TreePop();
 			}
 
-			if (ImGui::TreeNode("Entity bounds"))
+			if (!game::environment::is_sp() && ImGui::TreeNode("Entity bounds"))
 			{
 				ImGui::Checkbox("Draw", &entity_bound_settings.enabled);
 				ImGui::Checkbox("Lock camera", &entity_bound_settings.camera_locked);
@@ -605,9 +657,11 @@ namespace gui::debug
 
 				float screen_center[2]{};
 				ImGuiWindow* window = ImGui::GetCurrentWindow();
-				world_pos_to_screen_pos(origin, screen_center);
-				window->DrawList->AddText(ImGui::GetDefaultFont(), ImGui::GetFontSize(), ImVec2(screen_center[0],
-					screen_center[1]), ImColor(255, 255, 0, 255), utils::string::va("%i", node->constant.type), 0, 0.f, 0);
+				if (world_pos_to_screen_pos(origin, screen_center))
+				{
+					window->DrawList->AddText(ImGui::GetDefaultFont(), ImGui::GetFontSize(), ImVec2(screen_center[0],
+						screen_center[1]), ImColor(255, 255, 0, 255), get_node_type_name(node->constant.type), 0, 0.f, 0);
+				}
 
 				switch (path_node_settings.type)
 				{
@@ -764,7 +818,7 @@ namespace gui::debug
 
 		void update_camera()
 		{
-			auto refdef = *game::refdef;
+			const auto refdef = get_refdef();
 			if (refdef == nullptr)
 			{
 				return;
@@ -888,7 +942,7 @@ namespace gui::debug
 	public:
 		void post_unpack() override
 		{
-			if (game::environment::is_dedi() || game::environment::is_sp())
+			if (game::environment::is_dedi())
 			{
 				return;
 			}
@@ -938,7 +992,7 @@ namespace gui::debug
 
 			gui::on_frame([]()
 			{
-				if (!game::SV_Loaded() || game::VirtualLobby_Loaded() || !game::CL_IsCgameInitialized() || cl_paused->current.integer)
+				if (!can_draw())
 				{
 					return;
 				}
@@ -970,7 +1024,7 @@ namespace gui::debug
 
 			scheduler::loop([]()
 			{
-				if (!game::SV_Loaded() || game::VirtualLobby_Loaded() || !game::CL_IsCgameInitialized() || cl_paused->current.integer)
+				if (!can_draw())
 				{
 					return;
 				}

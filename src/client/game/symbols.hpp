@@ -544,8 +544,8 @@ namespace game
 
 	WEAK symbol<int64_t(ID3D11Buffer**)> R_DestroyComputeBuffers{0x14007C550, 0x140091AD0};
 	WEAK symbol<refdef_t*> refdef{0x0, 0x142917A28};
-	WEAK symbol<PathData> pathdata{0x0, 0x1461D9090};
-	WEAK symbol<unsigned __int64(pathnode_t* node, float* pos)> WorldifyPosFromParent{0x0, 0x140320FB0};
+	WEAK symbol<PathData> pathdata{0x1456C72C0, 0x1461D9090};
+	WEAK symbol<unsigned __int64(pathnode_t* node, float* pos)> WorldifyPosFromParent{0x1402FC2D0, 0x140320FB0};
 	WEAK symbol<GfxScene> scene{0x0, 0x14243AD80};
 
 	namespace sp
