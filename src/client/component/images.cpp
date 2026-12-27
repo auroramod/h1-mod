@@ -19,7 +19,50 @@ namespace images
 	{
 		utils::hook::detour load_texture_hook;
 		utils::hook::detour setup_texture_hook;
+		utils::hook::detour load_stream_info_hook;
 		utils::concurrency::container<std::unordered_map<std::string, std::string>> overriden_textures;
+
+		struct image_directories
+		{
+			std::vector<std::string> search_paths;
+			std::vector<std::string> directories;
+		};
+
+		utils::concurrency::container<image_directories> image_directory_cache;
+
+		bool read_image_file(const std::string& name, std::string* data)
+		{
+			auto search_paths = filesystem::get_search_paths();
+			const auto directories = image_directory_cache.access<std::vector<std::string>>([&](image_directories& cache)
+			{
+				if (cache.search_paths != search_paths)
+				{
+					cache.directories.clear();
+					for (const auto& path : search_paths)
+					{
+						auto directory = path + "/images";
+						if (utils::io::directory_exists(directory))
+						{
+							cache.directories.emplace_back(std::move(directory));
+						}
+					}
+
+					cache.search_paths = std::move(search_paths);
+				}
+
+				return cache.directories;
+			});
+
+			for (const auto& directory : directories)
+			{
+				if (utils::io::read_file(directory + "/" + name + ".png", data))
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
 
 		std::optional<std::string> load_image(game::GfxImage* image)
 		{
@@ -32,7 +75,7 @@ namespace images
 				}
 			});
 
-			if (data.empty() && !filesystem::read_file(utils::string::va("images/%s.png", image->name), &data))
+			if (data.empty() && !read_image_file(image->name, &data))
 			{
 				return {};
 			}
@@ -51,14 +94,32 @@ namespace images
 			return utils::image(*image_file);
 		}
 
+		void clear_stream_info(game::GfxImage* image)
+		{
+			utils::hook::invoke<void>(SELECT_VALUE(0x1FB010_b, 0x3A0F70_b), image);
+			image->streamed = 0;
+			std::memset(image->streams, 0, sizeof(image->streams));
+		}
+
 		bool load_custom_texture(game::GfxImage* image)
 		{
+			if (!image->name || *game::d3d11_device == nullptr)
+			{
+				return false;
+			}
+
 			auto raw_image = load_raw_image_from_file(image);
 			if (!raw_image)
 			{
 				return false;
 			}
 
+			if (image->streamed)
+			{
+				clear_stream_info(image);
+			}
+
+			image->texture = {};
 			image->mapType = game::MAPTYPE_2D;
 			image->semantic = 2;
 			image->category = 3;
@@ -75,23 +136,38 @@ namespace images
 			return true;
 		}
 
-		void load_texture_stub(game::GfxImage* image, void* a2, int* a3)
-		//void load_texture_stub(void* a1, game::GfxImage* image)
+		bool try_load_custom_texture(game::GfxImage* image)
 		{
 			try
 			{
-				if (load_custom_texture(image))
-				{
-					return;
-				}
+				return load_custom_texture(image);
 			}
-			catch (std::exception& e)
+			catch (const std::exception& e)
 			{
 				console::error("Failed to load image %s: %s\n", image->name, e.what());
 			}
 
-			load_texture_hook.invoke<void>(image, a2, a3);
-			//load_texture_hook.invoke<void>(a1, image);
+			return false;
+		}
+
+		void load_texture_stub(void* load_def, game::GfxImage* image)
+		{
+			if (!image->streamed && try_load_custom_texture(image))
+			{
+				return;
+			}
+
+			load_texture_hook.invoke<void>(load_def, image);
+		}
+
+		void load_stream_info_stub(game::GfxImage* image)
+		{
+			load_stream_info_hook.invoke<void>(image);
+
+			if (image->streamed)
+			{
+				try_load_custom_texture(image);
+			}
 		}
 
 		int setup_texture_stub(game::GfxImage* image, void* a2, void* a3)
@@ -124,8 +200,8 @@ namespace images
 			}
 
 			setup_texture_hook.create(SELECT_VALUE(0x83300_b, 0xA4AA0_b), setup_texture_stub);
-			load_texture_hook.create(SELECT_VALUE(0x82050_b, 0xA37A0_b), load_texture_stub);
-			//load_texture_hook.create(SELECT_VALUE(0x55F870_b, 0x6829C0_b), load_texture_stub);
+			load_texture_hook.create(SELECT_VALUE(0x55F870_b, 0x6829C0_b), load_texture_stub);
+			load_stream_info_hook.create(SELECT_VALUE(0x1FAC40_b, 0x3A0BA0_b), load_stream_info_stub);
 		}
 	};
 }
